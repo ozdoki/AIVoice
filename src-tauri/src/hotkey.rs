@@ -455,7 +455,7 @@ mod windows_impl {
     }
 
     struct RecordingKeys {
-        tx: tokio::sync::mpsc::UnboundedSender<(u64, RecordingKey)>,
+        tx: tokio::sync::mpsc::UnboundedSender<(u64, RecordingKey, Instant)>,
         press: Option<Press>,
     }
 
@@ -465,8 +465,10 @@ mod windows_impl {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<AppState>();
-                while let Some((epoch, key)) = rx.recv().await {
-                    if let Err(error) = handle_recording_key(&app, &state, epoch, key).await {
+                while let Some((epoch, key, received_at)) = rx.recv().await {
+                    if let Err(error) =
+                        handle_recording_key(&app, &state, epoch, key, received_at).await
+                    {
                         let _ = app.emit("hotkey://recording-error", error);
                     }
                 }
@@ -475,7 +477,8 @@ mod windows_impl {
         }
 
         fn send(&self, epoch: u64, key: RecordingKey) {
-            if self.tx.send((epoch, key)).is_err() {
+            // 直列化待ちとPTTの末尾待ちを含める。OSでの物理押下時刻は含まない。
+            if self.tx.send((epoch, key, Instant::now())).is_err() {
                 tracing::error!("recording hotkey handler stopped");
             }
         }
@@ -906,6 +909,7 @@ mod windows_impl {
         fn release_invalidates_queued_press_and_keeps_fifo_order() {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let mut keys = RecordingKeys { tx, press: None };
+            let before = Instant::now();
             keys.down(3, Some(115), Arc::new(AtomicBool::new(true)));
             keys.down(3, Some(115), Arc::new(AtomicBool::new(true)));
             keys.poll_release(|vk| vk == 115);
@@ -913,22 +917,27 @@ mod windows_impl {
             keys.up();
             keys.down(4, None, Arc::new(AtomicBool::new(true)));
             keys.poll_release(|_| panic!("hook key has its own up event"));
-            let (3, RecordingKey::PushDown(Some(first))) = rx.try_recv().unwrap() else {
+            let (3, RecordingKey::PushDown(Some(first)), down_at) = rx.try_recv().unwrap() else {
                 panic!()
             };
             assert!(!first.load(Ordering::Acquire));
-            assert!(matches!(
-                rx.try_recv(),
-                Ok((3, RecordingKey::PushUp(Some(_))))
-            ));
-            let (4, RecordingKey::PushDown(Some(second))) = rx.try_recv().unwrap() else {
+            let (3, RecordingKey::PushUp(Some(deadline)), up_at) = rx.try_recv().unwrap() else {
                 panic!()
             };
+            assert!(before <= down_at && down_at <= up_at);
+            assert!(deadline >= down_at + Duration::from_millis(30));
+            let (4, RecordingKey::PushDown(Some(second)), next_at) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(next_at >= up_at);
             assert!(second.load(Ordering::Acquire));
             assert!(rx.try_recv().is_err());
             keys.up();
             assert!(!second.load(Ordering::Acquire));
-            assert!(matches!(rx.try_recv(), Ok((4, RecordingKey::PushUp(None)))));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok((4, RecordingKey::PushUp(None), _))
+            ));
         }
 
         fn binding(ctrl: bool, alt: bool, key: &str) -> HotkeyBinding {

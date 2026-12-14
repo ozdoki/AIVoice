@@ -529,6 +529,7 @@ async fn start_recording_locked(
     trigger: RecordingTrigger,
     mode_override: Option<Mode>,
     ptt_held: Option<Arc<AtomicBool>>,
+    key_received: Option<std::time::Instant>,
 ) -> Result<(), String> {
     let start_requested = std::time::Instant::now();
     if state.pending_selected_learning.lock().await.is_some()
@@ -730,7 +731,17 @@ async fn start_recording_locked(
     tokio::spawn(async move {
         let Some(stop_rx) = stop_rx else { return };
         let first = level_rx.recv().await;
-        let first_ms = start_requested.elapsed().as_millis() as u64;
+        let first_received = std::time::Instant::now();
+        let first_ms = (first_received - start_requested).as_millis() as u64;
+        if let Some(received) = key_received {
+            tracing::info!(
+                target: "koetype_perf",
+                key_to_start_us = (start_requested - received).as_micros() as u64,
+                key_to_first_result_us = (first_received - received).as_micros() as u64,
+                received_level = first.is_some(),
+                "recording key to microphone result"
+            );
+        }
         {
             let state = app_level.state::<AppState>();
             let _guard = state.session_action.lock().await;
@@ -842,7 +853,11 @@ async fn active_session_snapshot(
     )
 }
 
-async fn stop_recording_locked(app: &tauri::AppHandle, state: &AppState) -> Result<String, String> {
+async fn stop_recording_locked(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    key_received: Option<std::time::Instant>,
+) -> Result<String, String> {
     if *state.session_kind.lock().await == Some(SessionKind::SelectedVoiceEdit) {
         return Err("選択音声編集は専用ホットキーでもう一度停止してください。".to_string());
     }
@@ -883,7 +898,20 @@ async fn stop_recording_locked(app: &tauri::AppHandle, state: &AppState) -> Resu
     let injector = TargetWindowInjector {
         target: target_window,
     };
+    let processing_started = std::time::Instant::now();
     let result = session_service::stop_session_inner(state, &injector, Some(app.clone())).await;
+    if let Some(received) = key_received {
+        let submitted = result
+            .as_ref()
+            .is_ok_and(|outcome| !outcome.final_text.is_empty() && outcome.inject_error.is_none());
+        tracing::info!(
+            target: "koetype_perf",
+            stop_key_to_processing_us = (processing_started - received).as_micros() as u64,
+            stop_key_to_result_us = received.elapsed().as_micros() as u64,
+            submitted,
+            "stop key to injection result"
+        );
+    }
     *state.session_kind.lock().await = None;
     *state.recording_trigger.lock().await = None;
 
@@ -1414,7 +1442,7 @@ pub async fn start_recording_session(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _guard = state.session_action.lock().await;
-    start_recording_locked(&app, &state, RecordingTrigger::Manual, None, None).await
+    start_recording_locked(&app, &state, RecordingTrigger::Manual, None, None, None).await
 }
 
 #[tauri::command]
@@ -1423,7 +1451,7 @@ pub async fn stop_recording_session(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let _guard = state.session_action.lock().await;
-    stop_recording_locked(&app, &state).await
+    stop_recording_locked(&app, &state, None).await
 }
 
 #[tauri::command]
@@ -1530,7 +1558,7 @@ pub async fn start_onboarding_test_recording(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _guard = state.session_action.lock().await;
-    start_recording_locked(&app, &state, RecordingTrigger::Manual, None, None).await
+    start_recording_locked(&app, &state, RecordingTrigger::Manual, None, None, None).await
 }
 
 #[tauri::command]
@@ -1559,6 +1587,7 @@ pub(crate) async fn handle_recording_key(
     state: &AppState,
     epoch: u64,
     key: RecordingKey,
+    received_at: std::time::Instant,
 ) -> Result<(), String> {
     if let RecordingKey::PushUp(Some(deadline)) = &key {
         tokio::time::sleep_until((*deadline).into()).await;
@@ -1593,13 +1622,16 @@ pub(crate) async fn handle_recording_key(
     };
     match action {
         ShortcutAction::Start(trigger) if !ptt_released(&held) => {
-            let result = start_recording_locked(app, state, trigger, mode, held).await;
+            let result =
+                start_recording_locked(app, state, trigger, mode, held, Some(received_at)).await;
             if result.is_err() {
                 state.discard_pending_shortcuts();
             }
             result
         }
-        ShortcutAction::Stop => stop_recording_locked(app, state).await.map(|_| ()),
+        ShortcutAction::Stop => stop_recording_locked(app, state, Some(received_at))
+            .await
+            .map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -1614,6 +1646,7 @@ pub async fn push_to_talk_down(
         &state,
         state.shortcut_epoch(),
         RecordingKey::PushDown(None),
+        std::time::Instant::now(),
     )
     .await
 }
@@ -1628,6 +1661,7 @@ pub async fn push_to_talk_up(
         &state,
         state.shortcut_epoch(),
         RecordingKey::PushUp(None),
+        std::time::Instant::now(),
     )
     .await
 }
@@ -1651,6 +1685,7 @@ pub async fn toggle_hands_free_recording_for_mode(
         &state,
         state.shortcut_epoch(),
         RecordingKey::Toggle(mode),
+        std::time::Instant::now(),
     )
     .await
 }

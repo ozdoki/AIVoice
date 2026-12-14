@@ -79,6 +79,29 @@ impl AudioInput for WasapiInput {
     }
 }
 
+/// 起動処理の最後に、初回のCOMオブジェクト生成だけをバックグラウンドで済ませる。
+/// デバイスは取得せず、録音時は従来どおりその時点の設定で開く。
+pub fn warm_up_device_enumerator() {
+    let started = std::time::Instant::now();
+    let ready = unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return;
+        }
+        let enumerator: windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
+        let ready = enumerator.is_ok();
+        drop(enumerator);
+        CoUninitialize();
+        ready
+    };
+    tracing::info!(
+        target: "koetype_perf",
+        enumerator_warmup_ms = started.elapsed().as_millis() as u64,
+        ready,
+        "audio device enumerator warmup"
+    );
+}
+
 /// キャプチャデバイスの一覧を返す。
 pub fn list_capture_devices() -> anyhow::Result<Vec<AudioDeviceInfo>> {
     unsafe {

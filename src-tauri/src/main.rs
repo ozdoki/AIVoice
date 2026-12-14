@@ -116,6 +116,9 @@ fn main() {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             });
+            // 画面作成・ホットキー登録を優先し、録音側は準備完了を待たない。
+            #[cfg(target_os = "windows")]
+            tauri::async_runtime::spawn_blocking(aivoice::audio::wasapi::warm_up_device_enumerator);
             startup_debug("setup: done");
             Ok(())
         })
