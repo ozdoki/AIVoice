@@ -138,6 +138,7 @@ fn capture_inner(
     chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<AudioChunk>>,
     wav_path: Option<PathBuf>,
 ) -> anyhow::Result<CapturedAudio> {
+    let init_started = std::time::Instant::now();
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -154,6 +155,7 @@ fn capture_inner(
         };
         let client: IAudioClient3 = device.Activate(CLSCTX_ALL, None)?;
 
+        let format_started = std::time::Instant::now();
         let mix = client.GetMixFormat()?;
         let fmt = read_format(&*mix)?;
 
@@ -168,6 +170,7 @@ fn capture_inner(
             &mut min_period,
             &mut max_period,
         )?;
+        let stream_started = std::time::Instant::now();
         client.InitializeSharedAudioStream(
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             default_period,
@@ -179,7 +182,18 @@ fn capture_inner(
         let event = CreateEventW(None, false, false, None)?;
         client.SetEventHandle(event)?;
         let capture: IAudioCaptureClient = client.GetService()?;
+        let start_requested = std::time::Instant::now();
         client.Start()?;
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "koetype_perf",
+            wasapi_init_ms = (started - init_started).as_millis() as u64,
+            device_activate_ms = (format_started - init_started).as_millis() as u64,
+            format_ms = (stream_started - format_started).as_millis() as u64,
+            stream_setup_ms = (start_requested - stream_started).as_millis() as u64,
+            client_start_ms = (started - start_requested).as_millis() as u64,
+            "microphone started"
+        );
 
         let mut samples: Vec<f32> = Vec::new();
         let mut writer = match wav_path.as_ref() {

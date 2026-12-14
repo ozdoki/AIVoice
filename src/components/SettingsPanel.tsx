@@ -290,10 +290,14 @@ export function SettingsPanel({ onClose, onOpenOnboarding, onSaved }: Props) {
             apiKey: apiKeyOverride,
           })
         : [
+            "gpt-transcribe",
             "gpt-realtime-whisper",
             "gpt-4o-mini-transcribe",
             "gpt-4o-transcribe",
             "whisper-1",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
             "gpt-4o-mini",
             "gpt-4.1-mini",
           ];
@@ -2492,7 +2496,7 @@ export function SettingsPanel({ onClose, onOpenOnboarding, onSaved }: Props) {
               )}
             </div>
             <p className="settings-note">
-              料金はローカル推定です。OpenAI公式価格を2026-06-24時点で確認し、ASRは分単価、Polishは推定トークン数で概算しています。実際の請求額はプロバイダ、モデル、トークン化、割引、リージョン設定に依存します。
+              通常入力の件数と音声認識費は貼り付け成功分のみで、採用した認識モデルの分単価から概算します。Polishは選択音声編集・履歴・復元・整形失敗も含め、APIが返したトークン数で計算します。取得できない場合は通常入力の成功分だけ本文から推定します。認識の失敗・再試行やキャッシュ料金、プロバイダによる差は反映されません。
             </p>
           </SettingsSection>
           </div>

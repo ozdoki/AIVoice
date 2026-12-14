@@ -432,7 +432,9 @@ pub async fn set_mode(
         "Raw"
     };
     let status_label = match *state.recording_state.lock().await {
-        RecordingState::Recording => "録音中",
+        // The active session owns the tray status while the microphone is starting
+        // or recording. A mode change only affects the next session.
+        RecordingState::Recording => return Ok(()),
         RecordingState::Processing => "処理中",
         RecordingState::Idle => "待機中",
     };
@@ -489,6 +491,7 @@ async fn start_recording_locked(
     trigger: RecordingTrigger,
     mode_override: Option<Mode>,
 ) -> Result<(), String> {
+    let start_requested = std::time::Instant::now();
     if state.pending_selected_learning.lock().await.is_some()
         || state.pending_selected_voice_edit.lock().await.is_some()
         || state.active_selected_voice_edit.lock().await.is_some()
@@ -618,6 +621,11 @@ async fn start_recording_locked(
         session_app_process.clone(),
     )
     .map_err(|error| error.to_string())?;
+    tracing::info!(
+        target: "koetype_perf",
+        prepare_ms = start_requested.elapsed().as_millis() as u64,
+        "recording prepared"
+    );
     if let Err(error) = session_service::start_session_inner(
         state,
         Some(level_tx),
@@ -649,14 +657,14 @@ async fn start_recording_locked(
     } else {
         "Raw"
     };
-    tray::update_status(app, "録音中", mode_label);
+    tray::update_status(app, "マイク準備中", mode_label);
     let _ = app.emit(
         "session://state-changed",
         SessionUiEvent {
             state: RecordingState::Recording,
             mode: session_mode,
             polish_preset: Some(session_polish_preset),
-            phase: "recording".to_string(),
+            phase: "preparing".to_string(),
             raw_text: None,
             final_text: None,
             history_id: None,
@@ -666,8 +674,63 @@ async fn start_recording_locked(
     );
 
     let app_level = app.clone();
+    let stop_rx = state
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .map(|s| s.stop_tx.subscribe());
     tokio::spawn(async move {
+        let Some(stop_rx) = stop_rx else { return };
+        let first = level_rx.recv().await;
+        let first_ms = start_requested.elapsed().as_millis() as u64;
+        {
+            let state = app_level.state::<AppState>();
+            let _guard = state.session_action.lock().await;
+            // Stop and cancel change or drop this session's watch sender. A delayed
+            // notification must never mark the next recording as ready.
+            if !capture_is_active(&stop_rx) {
+                return;
+            }
+            let Some(level) = first else {
+                let (mode, polish_preset, _) = active_session_snapshot(&state).await;
+                let _ = hotkey::set_cancel_hotkey_enabled(false);
+                let outcome = session_service::cancel_session_inner(&state).await;
+                *state.session_kind.lock().await = None;
+                let error = "マイクを開始できませんでした。入力デバイスとマイクのアクセス許可を確認してください。".to_string();
+                if let Some(id) = outcome.recovery_id {
+                    let _ = recovery::mark_failed(&app_level, &id, error.clone());
+                }
+                tray::update_status(&app_level, "エラー", mode_label);
+                let _ = app_level.emit(
+                    "session://state-changed",
+                    SessionUiEvent {
+                        state: RecordingState::Idle,
+                        mode,
+                        polish_preset,
+                        phase: "failed".to_string(),
+                        raw_text: None,
+                        final_text: None,
+                        history_id: None,
+                        polish_state: None,
+                        error: Some(error),
+                    },
+                );
+                return;
+            };
+            tracing::info!(
+                target: "koetype_perf",
+                start_to_first_level_ms = first_ms,
+                "first microphone level received"
+            );
+            session_service::emit_phase(Some(&app_level), "recording");
+            tray::update_status(&app_level, "録音中", mode_label);
+            let _ = app_level.emit("audio://level", level);
+        }
         while let Some(level) = level_rx.recv().await {
+            if !capture_is_active(&stop_rx) {
+                break;
+            }
             let _ = app_level.emit("audio://level", level);
         }
     });
@@ -700,6 +763,10 @@ async fn start_recording_locked(
         });
     }
     Ok(())
+}
+
+fn capture_is_active(stop_rx: &tokio::sync::watch::Receiver<bool>) -> bool {
+    matches!(stop_rx.has_changed(), Ok(false)) && !*stop_rx.borrow()
 }
 
 async fn active_session_snapshot(
@@ -808,7 +875,6 @@ async fn stop_recording_locked(app: &tauri::AppHandle, state: &AppState) -> Resu
                 let _ =
                     recovery::mark_failed(app, recovery_id, "履歴保存に失敗しました。".to_string());
             }
-            let settings = state.settings.lock().await.clone();
             if let Err(error) = local_data::record_usage(
                 app,
                 SessionMetrics {
@@ -816,15 +882,19 @@ async fn stop_recording_locked(app: &tauri::AppHandle, state: &AppState) -> Resu
                     raw_text: outcome.raw_text.clone(),
                     final_text: outcome.final_text.clone(),
                     duration_ms: outcome.duration_ms,
-                    api_model: settings.api_model,
-                    polish_model: settings.polish_model,
+                    api_model: outcome.asr_model.clone(),
+                    polish_model: outcome.polish_model.clone(),
+                    polish_usage: outcome.polish_usage.clone(),
                 },
             ) {
                 tracing::warn!("failed to record usage: {error}");
             }
             saved_id
         }
-        Ok(_) => None,
+        Ok(outcome) => {
+            local_data::record_polish_usage_only(app, outcome.polish_usage.as_ref());
+            None
+        }
         Err(error) => {
             let entry = local_data::make_history_entry(
                 String::new(),
@@ -1138,23 +1208,25 @@ async fn stop_selected_voice_edit_locked(
         // 原選択本文はrecoveryへ保存しない。raw_text相当は音声指示だけ。
         recovery::mark_text_ready(app, &active.recovery_id, instruction.clone(), String::new())
             .map_err(|error| error.to_string())?;
-        let proposal = match tokio::time::timeout(
+        let proposal_attempt = match tokio::time::timeout(
             std::time::Duration::from_secs(selected_voice_edit::EDIT_TIMEOUT_SECS),
-            crate::polish::edit_selected_text(&settings, &active.original_text, &instruction),
+            crate::polish::edit_selected_text_attempt(&settings, &active.original_text, &instruction),
         )
         .await
         {
-            Ok(result) => result.map_err(|error| {
-                let message = format!("選択音声編集APIに失敗しました。元の選択本文は変更していません: {error}");
-                let _ = recovery::mark_failed(app, &active.recovery_id, message.clone());
-                message
-            })?,
+            Ok(result) => result,
             Err(_) => {
                 let message = "選択音声編集APIが90秒でタイムアウトしました。元の選択本文は変更していません。".to_string();
                 let _ = recovery::mark_failed(app, &active.recovery_id, message.clone());
                 return Err(message);
             }
         };
+        local_data::record_polish_usage_only(app, proposal_attempt.usage.as_ref());
+        let proposal = proposal_attempt.result.map_err(|error| {
+            let message = format!("選択音声編集APIに失敗しました。元の選択本文は変更していません: {error}");
+            let _ = recovery::mark_failed(app, &active.recovery_id, message.clone());
+            message
+        })?;
         if proposal.trim().is_empty()
             || proposal.chars().count() > crate::selection::MAX_SELECTED_TEXT_CHARS
         {
@@ -1774,6 +1846,7 @@ pub async fn rerun_history_polish(
         &post_asr_text,
     )
     .await;
+    local_data::record_polish_usage_only(&app, routed.polish_usage.as_ref());
     let snippets = local_data::load_snippets(&app).map_err(|error| error.to_string())?;
     let final_text = local_data::expand_snippets(&routed.text, &snippets);
     let _guard = state.history_action.lock().await;
@@ -3096,6 +3169,7 @@ pub async fn retry_recovery_session(
         &post_asr_text,
     )
     .await;
+    local_data::record_polish_usage_only(&app, routed.polish_usage.as_ref());
     let snippets = local_data::load_snippets(&app).map_err(|error| error.to_string())?;
     let final_text = local_data::expand_snippets(&routed.text, &snippets);
     recovery::mark_text_ready(&app, &id, raw_text, final_text)
@@ -3453,6 +3527,20 @@ pub async fn save_settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stopped_or_replaced_capture_cannot_signal_readiness() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        assert!(super::capture_is_active(&rx));
+        tx.send(true).unwrap();
+        assert!(!super::capture_is_active(&rx));
+        assert!(!super::capture_is_active(&tx.subscribe()));
+        let (old, old_rx) = tokio::sync::watch::channel(false);
+        drop(old);
+        let (_new, new_rx) = tokio::sync::watch::channel(false);
+        assert!(!super::capture_is_active(&old_rx));
+        assert!(super::capture_is_active(&new_rx));
+    }
+
     use std::{
         cell::Cell,
         io::{Read, Write},
@@ -3694,6 +3782,7 @@ mod tests {
     fn raw_live_transcript_off_skips_realtime_asr() {
         let settings = AppSettings {
             api_key: "sk-test".to_string(),
+            api_model: "gpt-realtime-whisper".to_string(),
             show_live_transcript_in_floating_bar: false,
             ..Default::default()
         };
@@ -3705,6 +3794,7 @@ mod tests {
     fn raw_live_transcript_on_uses_realtime_asr() {
         let settings = AppSettings {
             api_key: "sk-test".to_string(),
+            api_model: "gpt-realtime-whisper".to_string(),
             show_live_transcript_in_floating_bar: true,
             ..Default::default()
         };
@@ -3716,6 +3806,7 @@ mod tests {
     fn polish_live_transcript_off_keeps_realtime_asr() {
         let settings = AppSettings {
             api_key: "sk-test".to_string(),
+            api_model: "gpt-realtime-whisper".to_string(),
             show_live_transcript_in_floating_bar: false,
             ..Default::default()
         };

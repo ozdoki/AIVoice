@@ -21,8 +21,11 @@ pub fn inject_text_to_window(
     text: &str,
     target: &crate::context::FocusedWindowTarget,
 ) -> anyhow::Result<InjectionSuccess> {
-    if let Err(error) = crate::context::focus_window(target) {
-        return Err(error_with_clipboard_backup(text, error));
+    #[cfg(target_os = "windows")]
+    if !foreground_matches(target) {
+        if let Err(error) = crate::context::focus_window(target) {
+            return Err(error_with_clipboard_backup(text, error));
+        }
     }
     #[cfg(target_os = "windows")]
     let success = clipboard_paste(text, Some(target))?;
@@ -129,8 +132,16 @@ fn keyboard_input(
 
 #[cfg(target_os = "windows")]
 fn foreground_matches(expected: &crate::context::FocusedWindowTarget) -> bool {
-    crate::context::focused_window_target().is_some_and(|current| {
-        current.hwnd == expected.hwnd && current.process_id == expected.process_id
+    target_matches(expected, crate::context::focused_window_target().as_ref())
+}
+
+#[cfg(target_os = "windows")]
+fn target_matches(
+    expected: &crate::context::FocusedWindowTarget,
+    current: Option<&crate::context::FocusedWindowTarget>,
+) -> bool {
+    current.is_some_and(|window| {
+        window.hwnd == expected.hwnd && window.process_id == expected.process_id
     })
 }
 
@@ -322,6 +333,24 @@ fn clipboard_paste(
 mod tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE;
+
+    #[test]
+    fn fast_path_requires_matching_window_and_process() {
+        let mut current = crate::context::FocusedWindowTarget {
+            hwnd: 1,
+            process_id: 2,
+            process_name: String::new(),
+            window_title: String::new(),
+        };
+        let expected = current.clone();
+        assert!(!target_matches(&expected, None));
+        assert!(target_matches(&expected, Some(&current)));
+        current.hwnd = 3;
+        assert!(!target_matches(&expected, Some(&current)));
+        current.hwnd = expected.hwnd;
+        current.process_id = 4;
+        assert!(!target_matches(&expected, Some(&current)));
+    }
 
     #[test]
     fn keyboard_input_zeroes_the_unused_union_tail() {

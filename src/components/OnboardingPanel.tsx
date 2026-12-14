@@ -24,6 +24,7 @@ interface Props {
   settings: AppSettings;
   recordingState: RecordingState;
   sessionPhase: SessionPhase;
+  sessionError: string | null;
   onSettingsSaved: (settings: AppSettings) => void;
   onComplete: () => void;
   onClose: () => void;
@@ -35,6 +36,7 @@ export function OnboardingPanel({
   settings,
   recordingState,
   sessionPhase,
+  sessionError,
   onSettingsSaved,
   onComplete,
   onClose,
@@ -96,6 +98,18 @@ export function OnboardingPanel({
     () => testStarted && Boolean(testPreviewText.trim()),
     [testPreviewText, testStarted]
   );
+  let testResult = "停止後、成功するとここに文字起こし結果が出ます。";
+  if (testSucceeded) {
+    testResult = testPreviewText;
+  } else if (testStarted && sessionPhase === "failed") {
+    testResult = `${sessionError || "テスト録音に失敗しました。"} もう一度「録音開始」を押してください。`;
+  } else if (testStarted && sessionPhase === "preparing") {
+    testResult = "マイク準備中です。「録音中」と表示されてから話してください。";
+  } else if (testStarted && sessionPhase === "recording") {
+    testResult = "録音中です。話し終えたら「録音停止」を押してください。";
+  } else if (sessionPhase === "cancelled") {
+    testResult = "録音をキャンセルしました。";
+  }
 
   const saveDraftSettings = async (nextSettings: AppSettings) => {
     const payload = { ...nextSettings, api_key: "" };
@@ -328,12 +342,8 @@ export function OnboardingPanel({
                   録音停止
                 </button>
               </div>
-              <div className={`onboarding-test-result ${testSucceeded ? "is-success" : ""}`}>
-                {testSucceeded
-                  ? testPreviewText
-                  : sessionPhase === "cancelled"
-                    ? "録音をキャンセルしました。"
-                  : "停止後、成功するとここに文字起こし結果が出ます。"}
+              <div className={`onboarding-test-result ${testSucceeded ? "is-success" : ""}`} role="status">
+                {testResult}
               </div>
               <button
                 className="button secondary compact"

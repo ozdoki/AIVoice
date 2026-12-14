@@ -8,7 +8,10 @@ use crate::{
     polish::PolishState,
     recovery,
     settings::LanguageMode,
-    speech::openai_compatible::OpenAiCompatibleProvider,
+    speech::{
+        openai_compatible::{batch_transcription_model, OpenAiCompatibleProvider},
+        realtime::REALTIME_TRANSCRIPTION_MODEL,
+    },
     state::{AppState, Mode, RecordingState, SessionController},
 };
 
@@ -32,12 +35,15 @@ pub struct SessionOutcome {
     pub final_text: String,
     pub mode: Mode,
     pub polish_state: PolishState,
+    pub asr_model: String,
+    pub polish_model: String,
     pub duration_ms: u64,
     pub inject_error: Option<String>,
     pub inject_warning: Option<String>,
     pub recovery_id: Option<String>,
     pub polish_preset: String,
     pub app_process: String,
+    pub polish_usage: Option<crate::polish::ChatCompletionUsage>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,7 +67,7 @@ struct PhaseEvent {
     phase: String,
 }
 
-fn emit_phase(app: Option<&tauri::AppHandle>, phase: &str) {
+pub(crate) fn emit_phase(app: Option<&tauri::AppHandle>, phase: &str) {
     if let Some(app) = app {
         let _ = app.emit(
             "session://phase-changed",
@@ -187,12 +193,15 @@ pub async fn stop_session_inner(
             final_text: String::new(),
             mode: state.mode.lock().await.clone(),
             polish_state: PolishState::Unknown,
+            asr_model: String::new(),
+            polish_model: String::new(),
             duration_ms: 0,
             inject_error: None,
             inject_warning: None,
             recovery_id: None,
             polish_preset: String::new(),
             app_process: String::new(),
+            polish_usage: None,
         });
     };
 
@@ -208,11 +217,33 @@ pub async fn stop_session_inner(
         let stop_started = Instant::now();
         let _ = controller.stop_tx.send(true);
 
-        let audio = controller
+        let capture = controller
             .capture_task
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(anyhow::Error::from)
+            .and_then(|audio| audio);
+        let audio = match capture {
+            Ok(audio) if audio.frames() > 0 => audio,
+            other => {
+                // A quick release can beat the first WASAPI packet. Never submit an empty
+                // recording or inject a transcript from an abandoned realtime stream.
+                if let Some(task) = controller.realtime_task {
+                    task.abort();
+                    let _ = task.await;
+                }
+                let message = match other {
+                    Err(error) => error.to_string(),
+                    Ok(_) => {
+                        "音声を取得できませんでした。「録音中」と表示されてから話してください。"
+                            .to_string()
+                    }
+                };
+                if let (Some(app), Some(id)) = (app.as_ref(), recovery_id.as_ref()) {
+                    let _ = recovery::mark_failed(app, id, message.clone());
+                }
+                return Err(message);
+            }
+        };
         let capture_stop_ms = stop_started.elapsed().as_millis() as u64;
 
         let duration_ms = controller.started_at.elapsed().as_millis() as u64;
@@ -251,7 +282,7 @@ pub async fn stop_session_inner(
 
         let realtime_wait_started = Instant::now();
         let realtime_text = match controller.realtime_task {
-            Some(task) => match tokio::time::timeout(Duration::from_secs(8), task).await {
+            Some(mut task) => match tokio::time::timeout(Duration::from_secs(8), &mut task).await {
                 Ok(Ok(Ok(text))) if !text.trim().is_empty() => Some(text),
                 Ok(Ok(Ok(_))) => {
                     tracing::warn!("Realtime ASR returned empty text; falling back to batch ASR");
@@ -268,6 +299,7 @@ pub async fn stop_session_inner(
                     None
                 }
                 Err(_) => {
+                    task.abort();
                     tracing::warn!("Realtime ASR final timed out; falling back to batch ASR");
                     None
                 }
@@ -286,8 +318,8 @@ pub async fn stop_session_inner(
             partial_tx: None,
         };
         let mut batch_asr_ms = 0_u64;
-        let raw_text = match realtime_text {
-            Some(text) => text,
+        let (raw_text, asr_model) = match realtime_text {
+            Some(text) => (text, REALTIME_TRANSCRIPTION_MODEL.to_string()),
             None => {
                 let batch_started = Instant::now();
                 match provider
@@ -296,7 +328,7 @@ pub async fn stop_session_inner(
                 {
                     Ok(text) => {
                         batch_asr_ms = batch_started.elapsed().as_millis() as u64;
-                        text
+                        (text, batch_transcription_model(&provider.model))
                     }
                     Err(error) => {
                         batch_asr_ms = batch_started.elapsed().as_millis() as u64;
@@ -306,6 +338,7 @@ pub async fn stop_session_inner(
                             let _ = recovery::mark_failed(app, id, error.clone());
                         }
                         tracing::info!(
+                            target: "koetype_perf",
                             capture_stop_ms,
                             realtime_wait_ms,
                             batch_asr_ms,
@@ -336,6 +369,7 @@ pub async fn stop_session_inner(
         if matches!(current_mode, Mode::Polish) {
             emit_phase(app.as_ref(), "polishing");
         }
+        let polish_started = Instant::now();
         let routed = mode::route_with_style_examples(
             &current_mode,
             &current_settings_for_mode,
@@ -345,9 +379,22 @@ pub async fn stop_session_inner(
             &post_asr_text,
         )
         .await;
+        let polish_ms = if matches!(current_mode, Mode::Polish) {
+            polish_started.elapsed().as_millis() as u64
+        } else {
+            0
+        };
+        // Persist measured tokens even when a later local step fails before SessionOutcome.
+        let record_on_failure = |_: &anyhow::Error| {
+            if let Some(app) = app.as_ref() {
+                local_data::record_polish_usage_only(app, routed.polish_usage.as_ref());
+            }
+        };
         let polish_state = routed.polish_state;
         let final_text = if let Some(app) = app.as_ref() {
-            let snippets = local_data::load_snippets(app).map_err(|error| error.to_string())?;
+            let snippets = local_data::load_snippets(app)
+                .inspect_err(record_on_failure)
+                .map_err(|error| error.to_string())?;
             local_data::expand_snippets(&routed.text, &snippets)
         } else {
             routed.text
@@ -355,6 +402,7 @@ pub async fn stop_session_inner(
 
         if let (Some(app), Some(id)) = (app.as_ref(), recovery_id.as_ref()) {
             recovery::mark_text_ready(app, id, raw_text.clone(), final_text.clone())
+                .inspect_err(record_on_failure)
                 .map_err(|e| e.to_string())?;
         }
 
@@ -372,7 +420,9 @@ pub async fn stop_session_inner(
         };
         let inject_ms = inject_started.elapsed().as_millis() as u64;
         tracing::info!(
+            target: "koetype_perf",
             capture_stop_ms,
+            polish_ms,
             realtime_wait_ms,
             batch_asr_ms,
             inject_ms,
@@ -386,12 +436,15 @@ pub async fn stop_session_inner(
             final_text,
             mode: current_mode,
             polish_state,
+            asr_model,
+            polish_model: current_settings_for_mode.polish_model,
             duration_ms,
             inject_error,
             inject_warning,
             recovery_id,
             polish_preset: session_polish_preset,
             app_process: session_app_process,
+            polish_usage: routed.polish_usage,
         })
     }
     .await;
@@ -422,13 +475,18 @@ mod tests {
         }
     }
 
-    /// セッション付きの AppState を作る。キャプチャタスクは即座に空音声を返す。
+    /// セッション付きの AppState を作る。キャプチャタスクは音声1フレームを返す。
     async fn make_state_with_session() -> AppState {
         let state = AppState::default();
         let (stop_tx, stop_rx) = watch::channel(false);
         let capture_task = tokio::task::spawn_blocking(move || {
             drop(stop_rx);
-            Ok::<CapturedAudio, anyhow::Error>(CapturedAudio::default())
+            Ok::<CapturedAudio, anyhow::Error>(CapturedAudio {
+                samples: vec![0.1],
+                channels: 1,
+                sample_rate: 16_000,
+                ..Default::default()
+            })
         });
         *state.session.lock().await = Some(SessionController {
             stop_tx,
@@ -445,6 +503,84 @@ mod tests {
         });
         *state.recording_state.lock().await = RecordingState::Recording;
         state
+    }
+
+    #[tokio::test]
+    async fn stopping_before_first_packet_never_transcribes_or_injects() {
+        struct MustNotInject;
+        impl TextInjector for MustNotInject {
+            fn inject(&self, _: &str) -> anyhow::Result<inject::InjectionSuccess> {
+                panic!("cannot paste without captured frames")
+            }
+        }
+        for live in [false, true] {
+            let state = make_state_with_session().await;
+            {
+                let mut settings = state.settings.lock().await;
+                settings.api_key = "test".into();
+                settings.api_base_url = "http://127.0.0.1:0".into();
+            }
+            {
+                let mut session = state.session.lock().await;
+                let controller = session.as_mut().unwrap();
+                controller.capture_task = tokio::spawn(async { Ok(CapturedAudio::default()) });
+                if live {
+                    controller.realtime_task = Some(tokio::spawn(async { Ok("stale".into()) }));
+                }
+            }
+            let err = stop_session_inner(&state, &MustNotInject, None)
+                .await
+                .unwrap_err();
+            assert!(err.contains("音声を取得できません"));
+            assert!(matches!(
+                *state.recording_state.lock().await,
+                RecordingState::Idle
+            ));
+            assert!(state.session.lock().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_tracks_the_adopted_realtime_model_even_if_settings_change() {
+        let state = make_state_with_session().await;
+        {
+            let mut settings = state.settings.lock().await;
+            settings.api_key = "test".into();
+            settings.api_base_url = "http://127.0.0.1:0".into();
+            settings.api_model = "other".into();
+        }
+        state.session.lock().await.as_mut().unwrap().realtime_task =
+            Some(tokio::spawn(async { Ok("live".into()) }));
+        let outcome = stop_session_inner(&state, &NoOpInjector, None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.raw_text, "live");
+        assert_eq!(outcome.asr_model, "gpt-realtime-whisper");
+    }
+
+    #[tokio::test]
+    async fn batch_and_fallback_usage_match_the_model_sent_to_the_server() {
+        for fallback in [false, true] {
+            let state = make_state_with_session().await;
+            let (url, request) =
+                crate::polish::tests::serve_once("200 OK", r#"{"text":"batch"}"#.into());
+            {
+                let mut settings = state.settings.lock().await;
+                settings.api_key = "test".into();
+                settings.api_base_url = url;
+                settings.api_model = "gpt-realtime-whisper".into();
+            }
+            if fallback {
+                state.session.lock().await.as_mut().unwrap().realtime_task =
+                    Some(tokio::spawn(async { Err("offline".into()) }));
+            }
+            let outcome = stop_session_inner(&state, &NoOpInjector, None)
+                .await
+                .unwrap();
+            assert_eq!(outcome.asr_model, "gpt-4o-mini-transcribe");
+            let sent = request.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(sent.contains(&format!("name=\"model\"\r\n\r\n{}\r\n", outcome.asr_model)));
+        }
     }
 
     #[tokio::test]

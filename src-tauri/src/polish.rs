@@ -25,6 +25,20 @@ pub enum PolishFailure {
     EmptyResponse,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatCompletionUsage {
+    pub requested_model: String,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct PolishAttempt {
+    pub result: Result<String, PolishFailure>,
+    pub usage: Option<ChatCompletionUsage>,
+}
+
 impl PolishFailure {
     pub fn state(&self) -> PolishState {
         match self {
@@ -62,6 +76,28 @@ Fix grammar, punctuation, and formatting. \
 Remove filler words and false starts. \
 Output ONLY the improved text without any explanation or commentary.";
 const POLISH_TEMPERATURE: f32 = 0.1;
+
+fn apply_model_request_parameters(body: &mut serde_json::Value, model: &str, max_tokens: u32) {
+    let normalized_model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    if normalized_model.starts_with("gpt-5.6") {
+        body["max_completion_tokens"] = serde_json::json!(25_000);
+        body["reasoning_effort"] = serde_json::json!("low");
+        body["service_tier"] = serde_json::json!("default");
+    } else {
+        let key = if normalized_model.starts_with("gpt-5") {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[key] = serde_json::json!(max_tokens);
+        body["temperature"] = serde_json::json!(POLISH_TEMPERATURE);
+    }
+}
 
 const OUTPUT_GUARDRAILS: &str = "\
 Core rules:
@@ -194,24 +230,18 @@ fn build_request_body_with_examples(
 
     let mut body = serde_json::json!({
         "model": settings.polish_model,
-        "messages": messages,
-        "temperature": POLISH_TEMPERATURE
+        "messages": messages
     });
-    let token_limit_key = if settings
-        .polish_model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("gpt-5")
-    {
-        "max_completion_tokens"
-    } else {
-        "max_tokens"
-    };
-    body[token_limit_key] = serde_json::json!(1024);
+    apply_model_request_parameters(&mut body, &settings.polish_model, 1024);
     body
 }
 
 fn extract_polished_text(json: &serde_json::Value) -> Result<String, PolishFailure> {
+    if json["choices"][0]["finish_reason"] == "length" {
+        return Err(PolishFailure::InvalidResponse(
+            "truncated completion".into(),
+        ));
+    }
     let content = json["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| {
@@ -221,6 +251,22 @@ fn extract_polished_text(json: &serde_json::Value) -> Result<String, PolishFailu
         return Err(PolishFailure::EmptyResponse);
     }
     Ok(content.to_string())
+}
+
+fn extract_chat_completion_usage(
+    json: &serde_json::Value,
+    requested_model: &str,
+) -> Option<ChatCompletionUsage> {
+    Some(ChatCompletionUsage {
+        requested_model: requested_model.to_owned(),
+        model: json["model"]
+            .as_str()
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or(requested_model)
+            .to_owned(),
+        prompt_tokens: json["usage"]["prompt_tokens"].as_u64()?,
+        completion_tokens: json["usage"]["completion_tokens"].as_u64()?,
+    })
 }
 
 pub async fn polish_text(
@@ -239,16 +285,24 @@ pub async fn polish_text_with_examples(
     style_examples: &[StyleExample],
     text: &str,
 ) -> Result<String, PolishFailure> {
-    if settings.api_key.trim().is_empty() || settings.polish_model.trim().is_empty() {
-        return Err(PolishFailure::NotConfigured);
-    }
+    polish_attempt_with_examples(
+        settings,
+        dictionary_words,
+        focused_context,
+        style_examples,
+        text,
+    )
+    .await
+    .result
+}
 
-    let client = reqwest::Client::new();
-    let url = format!(
-        "{}/chat/completions",
-        settings.api_base_url.trim_end_matches('/')
-    );
-
+pub(crate) async fn polish_attempt_with_examples(
+    settings: &AppSettings,
+    dictionary_words: &[String],
+    focused_context: Option<&FocusedAppContext>,
+    style_examples: &[StyleExample],
+    text: &str,
+) -> PolishAttempt {
     let body = build_request_body_with_examples(
         settings,
         dictionary_words,
@@ -256,24 +310,44 @@ pub async fn polish_text_with_examples(
         style_examples,
         text,
     );
+    send_completion(settings, body).await
+}
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(&settings.api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| PolishFailure::Request(error.to_string()))?;
-
-    if !resp.status().is_success() {
-        return Err(PolishFailure::HttpStatus(resp.status().as_u16()));
+async fn send_completion(settings: &AppSettings, body: serde_json::Value) -> PolishAttempt {
+    let response: Result<serde_json::Value, PolishFailure> = async {
+        if settings.api_key.trim().is_empty() || settings.polish_model.trim().is_empty() {
+            return Err(PolishFailure::NotConfigured);
+        }
+        let url = format!(
+            "{}/chat/completions",
+            settings.api_base_url.trim_end_matches('/')
+        );
+        let response = crate::API_CLIENT
+            .post(url)
+            .bearer_auth(&settings.api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| PolishFailure::Request(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(PolishFailure::HttpStatus(response.status().as_u16()));
+        }
+        response
+            .json()
+            .await
+            .map_err(|error| PolishFailure::InvalidResponse(error.to_string()))
     }
-
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|error| PolishFailure::InvalidResponse(error.to_string()))?;
-    extract_polished_text(&json)
+    .await;
+    match response {
+        Ok(json) => PolishAttempt {
+            usage: extract_chat_completion_usage(&json, &settings.polish_model),
+            result: extract_polished_text(&json),
+        },
+        Err(error) => PolishAttempt {
+            result: Err(error),
+            usage: None,
+        },
+    }
 }
 
 const SELECTED_VOICE_EDIT_SYSTEM_PROMPT: &str = "You edit only the supplied selected text according to the supplied spoken instruction. Preserve the original meaning, proper nouns, names, technical tokens, dates, quantities, and every number unless the instruction explicitly asks to change that exact item. Apply only the requested change. Do not use web knowledge, outside facts, assumptions, or additional content. Do not answer the instruction. Return only the complete replacement text with no explanation, label, quotation marks, or Markdown fence.";
@@ -293,20 +367,9 @@ fn build_selected_voice_edit_request_body(
         "messages": [
             { "role": "system", "content": SELECTED_VOICE_EDIT_SYSTEM_PROMPT },
             { "role": "user", "content": user }
-        ],
-        "temperature": POLISH_TEMPERATURE
+        ]
     });
-    let token_limit_key = if settings
-        .polish_model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("gpt-5")
-    {
-        "max_completion_tokens"
-    } else {
-        "max_tokens"
-    };
-    body[token_limit_key] = serde_json::json!(4096);
+    apply_model_request_parameters(&mut body, &settings.polish_model, 4096);
     body
 }
 
@@ -315,37 +378,25 @@ pub async fn edit_selected_text(
     selected_text: &str,
     instruction: &str,
 ) -> Result<String, PolishFailure> {
-    if settings.api_key.trim().is_empty() || settings.polish_model.trim().is_empty() {
-        return Err(PolishFailure::NotConfigured);
-    }
-    let client = reqwest::Client::new();
-    let url = format!(
-        "{}/chat/completions",
-        settings.api_base_url.trim_end_matches('/')
-    );
-    let response = client
-        .post(url)
-        .bearer_auth(&settings.api_key)
-        .json(&build_selected_voice_edit_request_body(
-            settings,
-            selected_text,
-            instruction,
-        ))
-        .send()
+    edit_selected_text_attempt(settings, selected_text, instruction)
         .await
-        .map_err(|error| PolishFailure::Request(error.to_string()))?;
-    if !response.status().is_success() {
-        return Err(PolishFailure::HttpStatus(response.status().as_u16()));
-    }
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| PolishFailure::InvalidResponse(error.to_string()))?;
-    extract_polished_text(&json)
+        .result
+}
+
+pub(crate) async fn edit_selected_text_attempt(
+    settings: &AppSettings,
+    selected_text: &str,
+    instruction: &str,
+) -> PolishAttempt {
+    send_completion(
+        settings,
+        build_selected_voice_edit_request_body(settings, selected_text, instruction),
+    )
+    .await
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
@@ -430,13 +481,21 @@ mod tests {
                 })
                 .unwrap_or(0);
             if data.len() >= header_end + 4 + content_length {
+                // ASR multipart requests include a binary WAV. Only their text fields
+                // are inspected here. Keep JSON request decoding strict.
+                if headers.contains("multipart/form-data") {
+                    return String::from_utf8_lossy(&data).into_owned();
+                }
                 break;
             }
         }
         String::from_utf8(data).unwrap()
     }
 
-    fn serve_once(status: &str, response_body: String) -> (String, mpsc::Receiver<String>) {
+    pub(crate) fn serve_once(
+        status: &str,
+        response_body: String,
+    ) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let status = status.to_string();
@@ -652,7 +711,18 @@ mod tests {
     }
 
     #[test]
-    fn request_body_uses_gpt5_completion_token_parameter() {
+    fn request_body_uses_model_compatible_parameters() {
+        let gpt56_settings = AppSettings {
+            polish_model: "gpt-5.6-terra".to_string(),
+            ..AppSettings::default()
+        };
+        let body = build_request_body(&gpt56_settings, &[], None, "本文");
+        assert_eq!(body["max_completion_tokens"], 25_000);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["service_tier"], "default");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_tokens").is_none());
+
         let gpt5_settings = AppSettings {
             polish_model: "gpt-5.4-mini".to_string(),
             ..AppSettings::default()
@@ -660,6 +730,7 @@ mod tests {
         let body = build_request_body(&gpt5_settings, &[], None, "本文");
         assert_eq!(body["max_completion_tokens"], 1024);
         assert!(body.get("max_tokens").is_none());
+        assert!(body.get("reasoning_effort").is_none());
 
         let legacy_settings = AppSettings {
             polish_model: "gpt-4o-mini".to_string(),
@@ -668,6 +739,102 @@ mod tests {
         let body = build_request_body(&legacy_settings, &[], None, "本文");
         assert_eq!(body["max_tokens"], 1024);
         assert!(body.get("max_completion_tokens").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn selected_voice_edit_uses_gpt56_compatible_parameters() {
+        let settings = AppSettings {
+            polish_model: "GPT-5.6-TERRA".to_string(),
+            ..AppSettings::default()
+        };
+        let body = build_selected_voice_edit_request_body(&settings, "本文", "簡潔にして");
+        assert_eq!(body["max_completion_tokens"], 25_000);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["service_tier"], "default");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn namespaced_gpt_5_6_and_legacy_models_keep_their_policies() {
+        let namespaced = AppSettings {
+            polish_model: "provider/openai/gpt-5.6-terra-2026-07-31".to_string(),
+            ..AppSettings::default()
+        };
+        let body = build_request_body(&namespaced, &[], None, "本文");
+        assert_eq!(body["model"], namespaced.polish_model);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["service_tier"], "default");
+        assert_eq!(body["max_completion_tokens"], 25_000);
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_tokens").is_none());
+        for (model, key, limit) in [
+            ("gpt-5.4-mini", "max_completion_tokens", 1024),
+            ("gpt-4o-mini", "max_tokens", 1024),
+        ] {
+            let body = build_request_body(
+                &AppSettings {
+                    polish_model: model.to_string(),
+                    ..AppSettings::default()
+                },
+                &[],
+                None,
+                "本文",
+            );
+            assert_eq!(body[key], limit);
+            assert_eq!(body["temperature"], POLISH_TEMPERATURE);
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("service_tier").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_and_missing_content_preserve_usage_on_both_paths() {
+        for selected in [true, false] {
+            for choice in [
+                serde_json::json!({"finish_reason":"length","message":{"content":"cut"}}),
+                serde_json::json!({}),
+            ] {
+                let (api_base_url, _) = serve_once(
+                    "200 OK",
+                    serde_json::json!({
+                        "model":"gpt-5.6-terra-2026-07-31",
+                        "choices":[choice],
+                        "usage":{"prompt_tokens":12,"completion_tokens":25000}
+                    })
+                    .to_string(),
+                );
+                let settings = AppSettings {
+                    api_base_url,
+                    api_key: "test".into(),
+                    ..Default::default()
+                };
+                let usage = if selected {
+                    let attempt = edit_selected_text_attempt(&settings, "本文", "整えて").await;
+                    assert!(matches!(
+                        attempt.result,
+                        Err(PolishFailure::InvalidResponse(_))
+                    ));
+                    attempt.usage
+                } else {
+                    let routed = crate::mode::route(
+                        &crate::state::Mode::Polish,
+                        &settings,
+                        &[],
+                        None,
+                        "本文",
+                    )
+                    .await;
+                    assert_eq!(routed.text, "本文");
+                    routed.polish_usage
+                }
+                .unwrap();
+                assert_eq!(usage.requested_model, "gpt-5.6-terra");
+                assert_eq!(usage.model, "gpt-5.6-terra-2026-07-31");
+                assert_eq!((usage.prompt_tokens, usage.completion_tokens), (12, 25000));
+            }
+        }
     }
 
     #[test]
@@ -693,6 +860,32 @@ mod tests {
             })),
             Err(PolishFailure::EmptyResponse)
         ));
+        assert!(matches!(
+            extract_polished_text(&serde_json::json!({
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": { "content": "truncated" }
+                }]
+            })),
+            Err(PolishFailure::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn response_extraction_reads_usage_when_complete() {
+        let response = serde_json::json!({
+            "choices": [{ "message": { "content": "本文" } }],
+            "usage": { "prompt_tokens": 123, "completion_tokens": 456 }
+        });
+        assert_eq!(
+            extract_chat_completion_usage(&response, "legacy"),
+            Some(ChatCompletionUsage {
+                requested_model: "legacy".into(),
+                model: "legacy".into(),
+                prompt_tokens: 123,
+                completion_tokens: 456,
+            })
+        );
     }
 
     #[tokio::test]

@@ -1,10 +1,4 @@
-use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
@@ -18,35 +12,160 @@ use crate::{audio::AudioChunk, settings::LanguageMode};
 
 pub const REALTIME_TRANSCRIPTION_MODEL: &str = "gpt-realtime-whisper";
 const REALTIME_SAMPLE_RATE: u32 = 24_000;
-const LIVE_COMMIT_INTERVAL_MS: u64 = 800;
 
-struct AbortOnDrop<T> {
-    handle: Option<tokio::task::JoinHandle<T>>,
+// Count transmitted 24 kHz frames, not elapsed network time. Keep a short pause
+// with the preceding speech; bound uninterrupted turns even on a noisy mic.
+const FRAMES_PER_MS: usize = REALTIME_SAMPLE_RATE as usize / 1000;
+const MIN_TURN: usize = 1_000 * FRAMES_PER_MS;
+const PAUSE: usize = 450 * FRAMES_PER_MS;
+const MAX_TURN: usize = 15_000 * FRAMES_PER_MS;
+const MIN_COMMIT: usize = 100 * FRAMES_PER_MS;
+
+#[derive(Default)]
+struct TurnBoundary {
+    frames: usize,
+    quiet: usize,
+    heard_speech: bool,
 }
 
-impl<T> AbortOnDrop<T> {
-    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
-        Self {
-            handle: Some(handle),
+impl TurnBoundary {
+    fn append(&mut self, pcm: &[u8]) -> bool {
+        let frames = pcm.len() / 2;
+        self.frames += frames;
+        let energy: u64 = pcm
+            .chunks_exact(2)
+            .map(|bytes| {
+                let sample = i16::from_le_bytes([bytes[0], bytes[1]]) as i64;
+                (sample * sample) as u64
+            })
+            .sum();
+        // RMS threshold of approximately -42 dBFS for a capture packet.
+        if energy > frames as u64 * 256 * 256 {
+            self.heard_speech = true;
+            self.quiet = 0;
+        } else {
+            self.quiet += frames;
         }
-    }
-
-    fn is_finished(&self) -> bool {
-        self.handle
-            .as_ref()
-            .map_or(true, |handle| handle.is_finished())
-    }
-
-    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
-        self.handle.take().expect("join handle missing").await
+        self.frames >= MAX_TURN
+            || (self.frames >= MIN_TURN && self.heard_speech && self.quiet >= PAUSE)
     }
 }
+
+#[derive(Default)]
+struct Segment {
+    preview: String,
+    transcript: Option<String>,
+}
+
+#[derive(Default)]
+struct LiveTranscript {
+    segments: HashMap<String, Segment>,
+    // The empty predecessor is the head of this transcription session.
+    next: HashMap<String, String>,
+    last_ack: String,
+}
+
+fn append_segment(text: &mut String, segment: &str) {
+    let part = segment.trim();
+    if part.is_empty() {
+        return;
+    }
+    if !text.is_empty()
+        && (segment.starts_with(char::is_whitespace)
+            || (text.ends_with(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '!' | '?')
+            }) && part.starts_with(|c: char| c.is_ascii_alphanumeric())))
+    {
+        text.push(' ');
+    }
+    text.push_str(part);
+}
+
+impl LiveTranscript {
+    fn receive(&mut self, event: &serde_json::Value) -> Result<(), String> {
+        let id = event["item_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Realtime transcription missing item_id")?;
+        let segment = self.segments.entry(id.to_owned()).or_default();
+        match event["type"].as_str() {
+            Some("input_audio_buffer.committed") => {
+                if self.next.values().any(|known| known == id) {
+                    return Ok(());
+                }
+                let previous = match event.get("previous_item_id") {
+                    Some(serde_json::Value::Null) => "",
+                    Some(value) => value.as_str().ok_or("Invalid realtime predecessor")?,
+                    None => &self.last_ack, // Compatible servers may omit the link.
+                };
+                if previous == id || self.next.contains_key(previous) {
+                    return Err("Conflicting realtime commit order".into());
+                }
+                self.next.insert(previous.to_owned(), id.to_owned());
+                self.last_ack = id.to_owned();
+            }
+            Some("conversation.item.input_audio_transcription.delta")
+                if segment.transcript.is_none() =>
+            {
+                if let Some(delta) = event["delta"].as_str() {
+                    segment.preview.push_str(delta);
+                }
+            }
+            Some("conversation.item.input_audio_transcription.completed")
+                if segment.transcript.is_none() =>
+            {
+                segment.transcript = Some(
+                    event["transcript"]
+                        .as_str()
+                        .ok_or("Missing realtime final transcript")?
+                        .to_owned(),
+                );
+                segment.preview.clear();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // Only a contiguous committed prefix is final. Deltas can precede their
+    // acknowledgement, and completed events can arrive in any order.
+    fn render(&self) -> (String, usize) {
+        let mut text = String::new();
+        let mut previous = "";
+        let mut completed = 0;
+        while let Some(id) = self.next.get(previous) {
+            let segment = &self.segments[id];
+            if let Some(final_text) = &segment.transcript {
+                append_segment(&mut text, final_text);
+                completed += 1;
+                previous = id;
+            } else {
+                append_segment(&mut text, &segment.preview);
+                return (text, completed);
+            }
+        }
+        if completed == self.next.len() && self.segments.len() == completed + 1 {
+            if let Some(segment) = self
+                .segments
+                .values()
+                .find(|item| item.transcript.is_none())
+            {
+                append_segment(&mut text, &segment.preview);
+            }
+        }
+        (text, completed)
+    }
+
+    fn is_final(&self, commits: usize, completed: usize) -> bool {
+        commits == completed && self.next.len() == commits && self.segments.len() == commits
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
+        self.0.abort();
     }
 }
 
@@ -289,17 +408,16 @@ pub async fn transcribe_realtime(
     send_status(&status_tx, "session_ready", None);
     live_debug("sent realtime session.update");
 
-    let commit_count = Arc::new(AtomicUsize::new(0));
-    let sender_commit_count = commit_count.clone();
     let sender_status_tx = status_tx.clone();
-    let sender = AbortOnDrop::new(tokio::spawn(async move {
-        let mut last_commit = Instant::now();
-        let mut has_uncommitted_audio = false;
+    let mut sender = AbortOnDrop(tokio::spawn(async move {
+        let mut boundary = TurnBoundary::default();
+        let mut commits = 0_usize;
         while let Some(chunk) = audio_rx.recv().await {
             let pcm = downmix_resample_to_pcm16(&chunk);
             if pcm.is_empty() {
                 continue;
             }
+            let should_commit = boundary.append(&pcm);
             let append = serde_json::json!({
                 "type": "input_audio_buffer.append",
                 "audio": STANDARD.encode(pcm)
@@ -310,11 +428,7 @@ pub async fn transcribe_realtime(
                 send_status(&sender_status_tx, "error", Some(message.clone()));
                 return Err(message);
             }
-            has_uncommitted_audio = true;
-
-            if live_enabled
-                && last_commit.elapsed() >= Duration::from_millis(LIVE_COMMIT_INTERVAL_MS)
-            {
+            if live_enabled && should_commit {
                 let commit = serde_json::json!({ "type": "input_audio_buffer.commit" });
                 write
                     .send(Message::Text(commit.to_string().into()))
@@ -325,16 +439,26 @@ pub async fn transcribe_realtime(
                         send_status(&sender_status_tx, "error", Some(message.clone()));
                         message
                     })?;
-                let commits = sender_commit_count.fetch_add(1, Ordering::SeqCst) + 1;
+                commits += 1;
                 if commits <= 3 || commits % 10 == 0 {
                     live_debug(format!("sent realtime audio commit count={commits}"));
                 }
-                has_uncommitted_audio = false;
-                last_commit = Instant::now();
+                boundary = TurnBoundary::default();
             }
         }
 
-        if has_uncommitted_audio || !live_enabled {
+        if boundary.frames > 0 {
+            // A stop immediately after a pause must not discard a short tail.
+            if boundary.frames < MIN_COMMIT {
+                let padding = vec![0_u8; (MIN_COMMIT - boundary.frames) * 2];
+                let append = serde_json::json!({
+                    "type": "input_audio_buffer.append", "audio": STANDARD.encode(padding)
+                });
+                write
+                    .send(Message::Text(append.to_string().into()))
+                    .await
+                    .map_err(|error| format!("Realtime audio padding failed: {error}"))?;
+            }
             let commit = serde_json::json!({ "type": "input_audio_buffer.commit" });
             write
                 .send(Message::Text(commit.to_string().into()))
@@ -345,44 +469,51 @@ pub async fn transcribe_realtime(
                     send_status(&sender_status_tx, "error", Some(message.clone()));
                     message
                 })?;
-            let commits = sender_commit_count.fetch_add(1, Ordering::SeqCst) + 1;
+            commits += 1;
             live_debug(format!("sent final realtime audio commit count={commits}"));
         }
-        Ok(())
+        Ok::<usize, String>(commits)
     }));
 
-    let mut final_text = String::new();
-    let mut completed_segments: Vec<String> = Vec::new();
-    let mut current_segment = String::new();
-    let mut completed_count = 0_usize;
-    let mut delta_count = 0_usize;
+    let mut sent = None;
+    let mut transcript = LiveTranscript::default();
+    let mut single_final = None;
+    let mut completed = 0;
+    let mut preview = String::new();
+    let report_error = |message: String| {
+        send_status(&status_tx, "error", Some(message.clone()));
+        message
+    };
     loop {
-        let maybe_message = if live_enabled {
-            tokio::select! {
-                message = read.next() => message,
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    if sender.is_finished()
-                        && completed_count >= commit_count.load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    continue;
-                }
+        if let Some(commits) = sent {
+            if commits == 0 {
+                return Ok(String::new());
             }
-        } else {
-            read.next().await
-        };
-        let Some(message) = maybe_message else {
-            break;
+            if live_enabled && transcript.is_final(commits, completed) {
+                return Ok(preview);
+            }
+            if let Some(text) = single_final {
+                return Ok(text);
+            }
+        }
+        let message = tokio::select! {
+            biased;
+            result = &mut sender.0, if sent.is_none() => {
+                sent = Some(result.map_err(|error| format!("Realtime sender task failed: {error}"))??);
+                continue;
+            }
+            message = read.next() => message,
         };
         let message = match message {
-            Ok(message) => message,
-            Err(error) => {
-                let message = format!("Realtime receive failed: {error}");
-                live_debug(&message);
-                send_status(&status_tx, "error", Some(message.clone()));
-                return Err(message);
+            None | Some(Ok(Message::Close(_))) => {
+                return Err(report_error(
+                    "Realtime closed before all turns completed".into(),
+                ));
             }
+            Some(Err(error)) => {
+                return Err(report_error(format!("Realtime receive failed: {error}")));
+            }
+            Some(Ok(message)) => message,
         };
         let Message::Text(text) = message else {
             continue;
@@ -390,124 +521,258 @@ pub async fn transcribe_realtime(
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        let event_type = event.get("type").and_then(|value| value.as_str());
+        let event_type = event["type"].as_str();
         match event_type {
-            Some("conversation.item.input_audio_transcription.delta") => {
-                if let Some(delta) = event.get("delta").and_then(|value| value.as_str()) {
-                    delta_count += 1;
-                    if delta_count <= 3 || delta_count % 10 == 0 {
-                        tracing::debug!(
-                            delta_count,
-                            delta_chars = delta.chars().count(),
-                            "received realtime transcription delta"
-                        );
-                        live_debug(format!(
-                            "received realtime delta count={delta_count} chars={}",
-                            delta.chars().count()
-                        ));
-                    }
-                    send_status(&status_tx, "delta", None);
-                    if live_enabled {
-                        current_segment.push_str(delta);
-                        let mut preview = completed_segments.join(" ");
-                        if !current_segment.trim().is_empty() {
-                            if !preview.is_empty() {
-                                preview.push(' ');
-                            }
-                            preview.push_str(current_segment.trim());
-                        }
-                        if let Some(tx) = &partial_tx {
-                            let _ = tx.send(preview);
-                        }
-                    } else {
-                        final_text.push_str(delta);
-                    }
-                }
+            Some("input_audio_buffer.committed") if live_enabled => {}
+            Some("conversation.item.input_audio_transcription.delta") if live_enabled => {
+                send_status(&status_tx, "delta", None);
             }
             Some("conversation.item.input_audio_transcription.completed") => {
-                completed_count += 1;
-                tracing::info!(
-                    completed_count,
-                    delta_count,
-                    "received realtime transcription completed"
-                );
-                live_debug(format!(
-                    "received realtime completed count={completed_count} delta_count={delta_count}"
-                ));
                 send_status(&status_tx, "completed", None);
-                if live_enabled {
-                    let segment = event
-                        .get("transcript")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or(current_segment.as_str())
-                        .trim()
-                        .to_string();
-                    if !segment.is_empty() {
-                        completed_segments.push(segment);
-                    }
-                    current_segment.clear();
-                    final_text = completed_segments.join(" ");
-                    if let Some(tx) = &partial_tx {
-                        let _ = tx.send(final_text.clone());
-                    }
-                    if sender.is_finished()
-                        && completed_count >= commit_count.load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                } else {
-                    if let Some(transcript) =
-                        event.get("transcript").and_then(|value| value.as_str())
-                    {
-                        final_text = transcript.to_string();
-                    }
-                    break;
+                if !live_enabled {
+                    single_final = Some(
+                        event["transcript"]
+                            .as_str()
+                            .ok_or("Missing realtime final transcript")?
+                            .trim()
+                            .to_owned(),
+                    );
+                    continue;
                 }
             }
-            Some("error") => {
-                let message = event
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(|message| message.as_str())
+            Some("error" | "conversation.item.input_audio_transcription.failed") => {
+                let message = event["error"]["message"]
+                    .as_str()
                     .unwrap_or("Realtime API error")
-                    .to_string();
-                live_debug(format!("received realtime api error: {message}"));
-                send_status(&status_tx, "error", Some(message.clone()));
-                return Err(message);
+                    .to_owned();
+                return Err(report_error(message));
             }
-            Some(other) => {
-                if delta_count == 0 && completed_count == 0 {
-                    live_debug(format!(
-                        "received realtime event before transcript: {other}"
-                    ));
-                }
+            _ => continue,
+        }
+        transcript.receive(&event).map_err(report_error)?;
+        let (next, count) = transcript.render();
+        completed = count;
+        if next != preview {
+            preview = next;
+            if let Some(tx) = &partial_tx {
+                let _ = tx.send(preview.clone());
             }
-            None => {}
         }
     }
-
-    match sender.join().await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(error),
-        Err(error) => return Err(format!("Realtime sender task failed: {error}")),
-    }
-
-    tracing::info!(
-        completed_count,
-        delta_count,
-        final_chars = final_text.chars().count(),
-        "finished realtime transcription"
-    );
-    live_debug(format!(
-        "finished realtime completed_count={completed_count} delta_count={delta_count} final_chars={}",
-        final_text.chars().count()
-    ));
-    Ok(final_text.trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn pause_is_measured_in_audio_frames_and_continuous_speech_is_bounded() {
+        let voice = [0x00, 0x40].repeat(10 * FRAMES_PER_MS);
+        let quiet = vec![0; voice.len()];
+        let mut turn = TurnBoundary::default();
+        for _ in 0..80 {
+            assert!(!turn.append(&voice));
+        }
+        for _ in 0..44 {
+            assert!(!turn.append(&quiet));
+        }
+        assert!(turn.append(&quiet));
+        let mut turn = TurnBoundary::default();
+        for _ in 0..1499 {
+            assert!(!turn.append(&voice));
+        }
+        assert!(turn.append(&voice));
+        let mut turn = TurnBoundary::default();
+        for _ in 0..100 {
+            assert!(!turn.append(&quiet));
+        }
+    }
+
+    fn ack(id: &str, previous: Option<&str>) -> serde_json::Value {
+        json!({"type":"input_audio_buffer.committed","item_id":id,"previous_item_id":previous})
+    }
+
+    fn done(id: &str, text: &str) -> serde_json::Value {
+        json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":text})
+    }
+
+    #[test]
+    fn all_completion_orders_preserve_commits_and_ignore_duplicates_and_late_deltas() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut live = LiveTranscript::default();
+            let items = [
+                done("a", "今日は"),
+                done("b", "KoeType"),
+                done("c", "を使う。"),
+            ];
+            live.receive(&ack("c", Some("b"))).unwrap();
+            live.receive(&ack("a", None)).unwrap();
+            live.receive(&ack("b", Some("a"))).unwrap();
+            for (index, i) in order.into_iter().enumerate() {
+                live.receive(&items[i]).unwrap();
+                live.receive(&items[i]).unwrap();
+                live.receive(
+                    &json!({"type":"conversation.item.input_audio_transcription.delta",
+                    "item_id":items[i]["item_id"],"delta":"stale"}),
+                )
+                .unwrap();
+                let (text, count) = live.render();
+                assert!("今日はKoeTypeを使う。".starts_with(&text));
+                assert_eq!(live.is_final(3, count), index == 2);
+            }
+            assert_eq!(live.render(), ("今日はKoeTypeを使う。".to_owned(), 3));
+        }
+    }
+
+    #[test]
+    fn completion_before_ack_and_empty_turn_do_not_advance_across_a_gap() {
+        let mut live = LiveTranscript::default();
+        live.receive(&done("b", "world")).unwrap();
+        live.receive(&ack("b", Some("a"))).unwrap();
+        assert_eq!(live.render(), (String::new(), 0));
+        live.receive(&ack("a", None)).unwrap();
+        live.receive(&done("a", "Hello")).unwrap();
+        live.receive(&ack("c", Some("b"))).unwrap();
+        live.receive(&done("c", "")).unwrap();
+        assert_eq!(live.render(), ("Hello world".to_owned(), 3));
+        assert!(live.receive(&ack("d", Some("a"))).is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_first_delta_reports_live_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Drop the TCP connection after session.update, without a Close frame.
+            assert!(ws.next().await.unwrap().unwrap().is_text());
+        });
+        let (_audio, rx) = mpsc::unbounded_channel();
+        let (partial, _previews) = mpsc::unbounded_channel();
+        let (status, mut events) = mpsc::unbounded_channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            transcribe_realtime(
+                url,
+                "test".into(),
+                REALTIME_TRANSCRIPTION_MODEL.into(),
+                LanguageMode::Auto,
+                None,
+                rx,
+                Some(partial),
+                Some(status),
+            ),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with("Realtime receive failed"));
+        let mut errors = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.state == "error" {
+                errors.push(event.detail);
+            }
+        }
+        assert_eq!(errors, vec![Some(error)]);
+    }
+
+    #[tokio::test]
+    async fn loopback_live_waits_for_all_commits_and_rejects_disconnects() {
+        for disconnect in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut frames = 0;
+                for expected in [MIN_TURN, MIN_COMMIT] {
+                    loop {
+                        let frame = ws.next().await.unwrap().unwrap();
+                        let event: serde_json::Value =
+                            serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                        match event["type"].as_str().unwrap() {
+                            "session.update" => assert!(event["session"]["audio"]["input"]
+                                ["turn_detection"]
+                                .is_null()),
+                            "input_audio_buffer.append" => {
+                                frames += STANDARD
+                                    .decode(event["audio"].as_str().unwrap())
+                                    .unwrap()
+                                    .len()
+                                    / 2
+                            }
+                            "input_audio_buffer.commit" => break,
+                            _ => panic!("unexpected frame"),
+                        }
+                    }
+                    assert_eq!(frames, expected);
+                    frames = 0;
+                }
+                let mut events = vec![
+                    json!({"type":"conversation.item.input_audio_transcription.delta","item_id":"a","delta":"仮"}),
+                    ack("a", None),
+                    ack("b", Some("a")),
+                    done("b", "です。"),
+                    done("b", "です。"),
+                ];
+                if !disconnect {
+                    events.push(done("a", "12月14日"));
+                }
+                for event in events {
+                    ws.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                ws.close(None).await.unwrap();
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            for (ms, level) in [(550, 0.5), (450, 0.0), (20, 0.5)] {
+                tx.send(AudioChunk {
+                    samples: vec![level; ms * FRAMES_PER_MS],
+                    sample_rate: REALTIME_SAMPLE_RATE,
+                    channels: 1,
+                })
+                .unwrap();
+            }
+            drop(tx);
+            let (partial, mut previews) = mpsc::unbounded_channel();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                transcribe_realtime(
+                    url,
+                    "test".into(),
+                    REALTIME_TRANSCRIPTION_MODEL.into(),
+                    LanguageMode::Auto,
+                    None,
+                    rx,
+                    Some(partial),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            assert_eq!(previews.recv().await.as_deref(), Some("仮"));
+            if disconnect {
+                assert!(result.is_err());
+                assert!(previews.recv().await.is_none());
+            } else {
+                assert_eq!(result.unwrap(), "12月14日です。");
+                assert_eq!(previews.recv().await.as_deref(), Some("12月14日です。"));
+            }
+        }
+    }
 
     #[test]
     fn realtime_url_maps_openai_rest_base_to_transcription_ws() {
@@ -616,7 +881,7 @@ mod tests {
         }
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let guard = AbortOnDrop::new(tokio::spawn(async move {
+        let guard = AbortOnDrop(tokio::spawn(async move {
             let _signal = DropSignal(Some(tx));
             std::future::pending::<()>().await;
         }));

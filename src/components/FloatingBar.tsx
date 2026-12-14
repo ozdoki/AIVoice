@@ -105,9 +105,11 @@ export function FloatingBar() {
   }, []);
 
   useEffect(() => {
+    if (recordingState !== "recording" || !settings.show_floating_bar) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 250);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [recordingState, settings.show_floating_bar]);
 
   useEffect(() => () => {
     if (
@@ -175,7 +177,7 @@ export function FloatingBar() {
       setPhase(nextPhase ?? (state === "recording" ? "recording" : state === "processing" ? "transcribing" : "idle"));
 
       if (state === "recording" && settings.show_floating_bar) {
-        setRecordingStartedAt(Date.now());
+        setRecordingStartedAt(nextPhase === "preparing" ? null : Date.now());
         setLiveTranscript("");
         setLiveTranscriptError("");
         setLongAudioProgress(null);
@@ -302,6 +304,7 @@ export function FloatingBar() {
     let disposed = false;
 
     listen<{ phase: SessionPhase }>("session://phase-changed", (event) => {
+      if (event.payload.phase === "recording") setRecordingStartedAt(Date.now());
       setPhase(event.payload.phase);
     }).then((off) => { if (disposed) off(); else phaseOff = off; });
 
@@ -313,7 +316,7 @@ export function FloatingBar() {
 
   // 音量レベルリスナー（60fps でスムーズに追従）
   useEffect(() => {
-    if (!isTauri) return;
+    if (!isTauri || recordingState !== "recording" || !settings.show_floating_bar) return;
 
     let unlistener: (() => void) | undefined;
     let disposed = false;
@@ -334,7 +337,7 @@ export function FloatingBar() {
       unlistener?.();
       cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [recordingState, settings.show_floating_bar]);
 
   const handleStop = async () => {
     if (!isTauri) {
@@ -345,12 +348,14 @@ export function FloatingBar() {
   };
 
   const isRecording = recordingState === "recording";
+  const micReady = isRecording && phase === "recording";
   const isProcessing = recordingState === "processing";
   const elapsedSeconds = recordingStartedAt
     ? Math.max(0, Math.floor((now - recordingStartedAt) / 1000))
     : 0;
   const phaseLabel: Record<SessionPhase, string> = {
     idle: "待機中",
+    preparing: "マイク準備中",
     recording: "録音中",
     transcribing: "文字起こし中",
     polishing: "整形中",
@@ -387,7 +392,7 @@ export function FloatingBar() {
         <span>を長押しして音声入力</span>
       </div>
       <div className={`floating-pill ${isProcessing ? "is-processing" : ""}`}>
-        <span className={`recording-dot ${isRecording ? "is-active" : ""}`} />
+        <span className={`recording-dot ${micReady ? "is-active" : ""}`} />
         <span className="floating-mode">{mode === "polish" ? "Polish" : "Raw"}</span>
 
         <div className="floating-waveform">
@@ -404,7 +409,7 @@ export function FloatingBar() {
                 1,
                 Math.pow(boostedLevel * WAVEFORM_DISPLAY_GAIN, 0.45) * 1.45
               );
-              const h = isRecording
+              const h = micReady
                 ? Math.max(
                     BAR_MIN_H,
                     Math.min(
@@ -416,7 +421,7 @@ export function FloatingBar() {
               return (
                 <span key={i} className="waveform-bar" style={{
                   height: h,
-                  opacity: isRecording ? 0.5 + gain * 0.5 : 0.2,
+                  opacity: micReady ? 0.5 + gain * 0.5 : 0.2,
                 }} />
               );
             })
@@ -426,7 +431,7 @@ export function FloatingBar() {
         <span className="floating-status">
           {phaseLabel[phase]}
           {phase === "transcribing" && longAudioProgress && `: ${longAudioProgress.current}/${longAudioProgress.total}`}
-          {isRecording && ` ${elapsedSeconds}s`}
+          {micReady && ` ${elapsedSeconds}s`}
         </span>
 
         {isRecording && (

@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "KoeType",
         "width": 400,
         "height": 600,
@@ -20,6 +21,7 @@
       },
       {
         "label": "floating-bar",
+        "create": false,
         "title": "KoeType",
         "width": 380,
         "height": 190,

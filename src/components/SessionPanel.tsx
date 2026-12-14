@@ -138,6 +138,7 @@ export function SessionPanel({
   const polishLabel = polishStateLabel(visiblePolishState);
   const phaseLabel: Record<SessionPhase, string> = {
     idle: "待機中",
+    preparing: "マイク準備中",
     recording: "録音中",
     transcribing: "文字起こし中",
     polishing: "整形中",
@@ -148,8 +149,10 @@ export function SessionPanel({
   };
   const elapsedSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
 
-  const stateHint =
-    state === "idle"
+  const preparing = state === "recording" && phase === "preparing";
+  const stateHint = preparing
+    ? "「録音中」と表示されてから話してください"
+    : state === "idle"
       ? `録音を開始するには ${formatHotkey(pushToTalk)} を押してください`
       : state === "recording"
         ? "ショートカットを押すと録音を停止します"
@@ -266,16 +269,16 @@ export function SessionPanel({
   };
 
   return (
-    <div className={`session-panel state-${state}`}>
+    <div className={`session-panel state-${preparing ? "preparing" : state}`}>
       <div className="session-status" aria-live="polite">
         <div className="microphone-orbit">
           <Mic48Regular />
         </div>
-        <h2>{stateLabel[state]}</h2>
+        <h2>{preparing ? phaseLabel.preparing : stateLabel[state]}</h2>
         <p>{stateHint}</p>
         <div className="session-phase-row" aria-label="現在の処理段階">
           <span className={`phase-chip phase-${phase}`}>{phaseLabel[phase]}</span>
-          {state !== "idle" && <span className="elapsed-time">{elapsedSeconds}秒</span>}
+          {state !== "idle" && !preparing && <span className="elapsed-time">{elapsedSeconds}秒</span>}
         </div>
       </div>
 

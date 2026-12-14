@@ -110,32 +110,6 @@ fn normalize_key_name(input: &str) -> Option<String> {
     Some(canonical.to_string())
 }
 
-fn replace_registered_set<U, R>(
-    current: &HotkeySet,
-    next: &HotkeySet,
-    unregister: &mut U,
-    register: &mut R,
-) -> Result<(), String>
-where
-    U: FnMut(),
-    R: FnMut(&HotkeySet) -> Result<(), String>,
-{
-    unregister();
-    match register(next) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            unregister();
-            if let Err(restore_error) = register(current) {
-                tracing::error!("failed to restore previous hotkeys: {restore_error}");
-                return Err(format!(
-                    "{error} 以前のショートカットの復元にも失敗しました: {restore_error}"
-                ));
-            }
-            Err(error)
-        }
-    }
-}
-
 pub fn register_hotkeys(app: &AppHandle, bindings: HotkeySet) -> anyhow::Result<()> {
     let bindings = bindings
         .validate_and_normalize()
@@ -178,21 +152,31 @@ pub fn set_cancel_hotkey_enabled(enabled: bool) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::{
+        collections::{HashMap, HashSet},
         sync::{
             atomic::{AtomicBool, Ordering},
-            mpsc::{self, Receiver, SyncSender, TryRecvError},
-            OnceLock,
+            mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
+            Mutex, OnceLock,
         },
         time::Duration,
     };
 
     use tauri::{AppHandle, Emitter, Manager};
-    use windows::Win32::UI::{
-        Input::KeyboardAndMouse::{
-            GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
-            MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    use windows::Win32::{
+        Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
+                MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+                VK_SHIFT,
+            },
+            WindowsAndMessaging::{
+                CallNextHookEx, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
+                KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+                WM_SYSKEYDOWN, WM_SYSKEYUP,
+            },
         },
-        WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY},
     };
 
     use super::{HotkeyBinding, HotkeySet};
@@ -206,6 +190,34 @@ mod windows_impl {
 
     static MANAGER: OnceLock<HotkeyManager> = OnceLock::new();
     static PTT_POLLING: AtomicBool = AtomicBool::new(false);
+    static FALLBACK_STATE: OnceLock<Mutex<FallbackState>> = OnceLock::new();
+    static FALLBACK_EVENT_TX: OnceLock<Sender<FallbackEvent>> = OnceLock::new();
+
+    #[derive(Debug, Clone)]
+    struct FallbackBinding {
+        id: i32,
+        binding: HotkeyBinding,
+        vk: u32,
+    }
+
+    #[derive(Debug)]
+    struct RegistrationOutcome {
+        registered: Vec<i32>,
+        fallbacks: Vec<FallbackBinding>,
+    }
+
+    #[derive(Default)]
+    struct FallbackState {
+        bindings: Vec<FallbackBinding>,
+        held: HashMap<u32, i32>,
+        suppressed_until_up: HashSet<u32>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum FallbackEvent {
+        Down(i32),
+        Up(i32),
+    }
 
     enum WorkerCommand {
         Reconfigure {
@@ -225,15 +237,29 @@ mod windows_impl {
     pub fn install(app: &AppHandle, bindings: HotkeySet) -> anyhow::Result<()> {
         let (command_tx, command_rx) = mpsc::sync_channel::<WorkerCommand>(8);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (fallback_event_tx, fallback_event_rx) = mpsc::channel::<FallbackEvent>();
+        FALLBACK_STATE
+            .set(Mutex::new(FallbackState::default()))
+            .map_err(|_| anyhow::anyhow!("hotkey fallback state already initialized"))?;
+        FALLBACK_EVENT_TX
+            .set(fallback_event_tx)
+            .map_err(|_| anyhow::anyhow!("hotkey fallback channel already initialized"))?;
         let app_handle = app.clone();
 
-        std::thread::spawn(move || worker_loop(app_handle, command_rx, bindings, init_tx));
+        std::thread::spawn(move || {
+            worker_loop(app_handle, command_rx, fallback_event_rx, bindings, init_tx)
+        });
         let initial_result = init_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("hotkey worker initialization failed"))?;
         MANAGER
             .set(HotkeyManager { command_tx })
             .map_err(|_| anyhow::anyhow!("hotkey manager already initialized"))?;
+        tracing::info!(
+            target: "koetype_perf",
+            hotkey_registration_ok = initial_result.is_ok(),
+            "initial hotkey registration result"
+        );
         if let Err(error) = initial_result {
             tracing::warn!(
                 "initial hotkey registration failed; settings can be changed in the app: {error}"
@@ -279,12 +305,20 @@ mod windows_impl {
     fn worker_loop(
         app: AppHandle,
         command_rx: Receiver<WorkerCommand>,
+        fallback_event_rx: Receiver<FallbackEvent>,
         initial: HotkeySet,
         init_tx: SyncSender<Result<(), String>>,
     ) {
+        let fallback_hook = match install_fallback_hook() {
+            Ok(hook) => Some(hook),
+            Err(error) => {
+                tracing::warn!("reserved hotkey fallback is unavailable: {error}");
+                None
+            }
+        };
         let mut current = initial;
         let mut cancel_registered = false;
-        let initial_result = register_set(&current);
+        let initial_result = register_set(&current, fallback_hook.is_some());
         let mut current_registered = initial_result.is_ok();
         let _ = init_tx.send(initial_result.clone());
         if let Err(error) = initial_result {
@@ -308,9 +342,9 @@ mod windows_impl {
                 match command_rx.try_recv() {
                     Ok(WorkerCommand::Reconfigure { bindings, reply }) => {
                         let result = if current_registered {
-                            replace_set(&current, &bindings)
+                            replace_set(&current, &bindings, fallback_hook.is_some())
                         } else {
-                            register_set(&bindings)
+                            register_set(&bindings, fallback_hook.is_some())
                         };
                         if result.is_ok() {
                             current = bindings;
@@ -328,6 +362,10 @@ mod windows_impl {
                         return;
                     }
                 }
+            }
+
+            while let Ok(event) = fallback_event_rx.try_recv() {
+                dispatch_fallback_event(&app, event);
             }
 
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -372,6 +410,35 @@ mod windows_impl {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+
+        #[allow(unreachable_code)]
+        if let Some(hook) = fallback_hook {
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+    }
+
+    fn dispatch_fallback_event(app: &AppHandle, event: FallbackEvent) {
+        match event {
+            FallbackEvent::Down(HOTKEY_PUSH_TO_TALK) => {
+                let _ = app.emit("hotkey://push-to-talk-down", ());
+            }
+            FallbackEvent::Up(HOTKEY_PUSH_TO_TALK) => {
+                let _ = app.emit("hotkey://push-to-talk-up", ());
+            }
+            FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW) => {
+                let _ = app.emit("hotkey://hands-free-raw-toggle", ());
+            }
+            FallbackEvent::Down(HOTKEY_HANDS_FREE_POLISH) => {
+                let _ = app.emit("hotkey://hands-free-polish-toggle", ());
+            }
+            FallbackEvent::Down(HOTKEY_LEARN_SELECTED) => {
+                let _ = app.emit("hotkey://learn-selected", ());
+            }
+            FallbackEvent::Down(HOTKEY_VOICE_EDIT_SELECTED) => {
+                let _ = app.emit("hotkey://voice-edit-selected", ());
+            }
+            _ => {}
+        }
     }
 
     fn set_cancel_registration(enabled: bool, registered: &mut bool) -> Result<(), String> {
@@ -401,11 +468,28 @@ mod windows_impl {
         Ok(())
     }
 
-    fn replace_set(current: &HotkeySet, next: &HotkeySet) -> Result<(), String> {
-        super::replace_registered_set(current, next, &mut unregister_regular, &mut register_set)
+    fn replace_set(
+        current: &HotkeySet,
+        next: &HotkeySet,
+        fallback_available: bool,
+    ) -> Result<(), String> {
+        unregister_regular();
+        match register_set(next, fallback_available) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                unregister_regular();
+                if let Err(restore_error) = register_set(current, fallback_available) {
+                    tracing::error!("failed to restore previous hotkeys: {restore_error}");
+                    return Err(format!(
+                        "{error} 以前のショートカットの復元にも失敗しました: {restore_error}"
+                    ));
+                }
+                Err(error)
+            }
+        }
     }
 
-    fn register_set(bindings: &HotkeySet) -> Result<(), String> {
+    fn register_set(bindings: &HotkeySet, fallback_available: bool) -> Result<(), String> {
         let entries = [
             (HOTKEY_PUSH_TO_TALK, &bindings.push_to_talk),
             (HOTKEY_HANDS_FREE_RAW, &bindings.hands_free_raw),
@@ -413,14 +497,55 @@ mod windows_impl {
             (HOTKEY_LEARN_SELECTED, &bindings.learn_selected),
             (HOTKEY_VOICE_EDIT_SELECTED, &bindings.voice_edit_selected),
         ];
+        let outcome = register_entries(
+            &entries,
+            fallback_available,
+            |id, modifiers, vk| {
+                unsafe { RegisterHotKey(None, id, modifiers, vk) }
+                    .map_err(|error| error.to_string())
+            },
+            |id| {
+                let _ = unsafe { UnregisterHotKey(None, id) };
+            },
+        )?;
+        if let Err(error) = set_fallback_bindings(outcome.fallbacks) {
+            unregister_ids(&outcome.registered);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn register_entries<R, U>(
+        entries: &[(i32, &HotkeyBinding)],
+        fallback_available: bool,
+        mut register: R,
+        mut unregister: U,
+    ) -> Result<RegistrationOutcome, String>
+    where
+        R: FnMut(i32, HOT_KEY_MODIFIERS, u32) -> Result<(), String>,
+        U: FnMut(i32),
+    {
         let mut registered = Vec::new();
-        for (id, binding) in entries {
+        let mut fallbacks = Vec::new();
+        for &(id, binding) in entries {
             let modifiers = modifiers(binding);
             let vk = virtual_key(binding)
                 .ok_or_else(|| format!("未対応のショートカットキーです: {}", binding.key))?;
-            if let Err(error) = unsafe { RegisterHotKey(None, id, modifiers, vk) } {
+            if let Err(error) = register(id, modifiers, vk) {
+                if fallback_available {
+                    tracing::warn!(
+                        "{} could not be registered with RegisterHotKey; using keyboard hook fallback: {error}",
+                        binding.display()
+                    );
+                    fallbacks.push(FallbackBinding {
+                        id,
+                        binding: binding.clone(),
+                        vk,
+                    });
+                    continue;
+                }
                 for registered_id in registered {
-                    let _ = unsafe { UnregisterHotKey(None, registered_id) };
+                    unregister(registered_id);
                 }
                 return Err(format!(
                     "{} を登録できません。ほかのアプリで使用されている可能性があります: {error}",
@@ -429,7 +554,56 @@ mod windows_impl {
             }
             registered.push(id);
         }
+        Ok(RegistrationOutcome {
+            registered,
+            fallbacks,
+        })
+    }
+
+    fn unregister_ids(ids: &[i32]) {
+        for id in ids {
+            let _ = unsafe { UnregisterHotKey(None, *id) };
+        }
+    }
+
+    fn set_fallback_bindings(bindings: Vec<FallbackBinding>) -> Result<(), String> {
+        let state = FALLBACK_STATE
+            .get()
+            .ok_or_else(|| "予約済みショートカットの監視が初期化されていません。".to_string())?;
+        let mut state = state
+            .lock()
+            .map_err(|_| "予約済みショートカットの監視状態を更新できません。".to_string())?;
+        let release_push_to_talk = replace_fallback_state(&mut state, bindings);
+        suppress_physically_held_bindings(&mut state, |vk| unsafe {
+            GetAsyncKeyState(vk as i32) < 0
+        });
+        if release_push_to_talk {
+            if let Some(sender) = FALLBACK_EVENT_TX.get() {
+                let _ = sender.send(FallbackEvent::Up(HOTKEY_PUSH_TO_TALK));
+            }
+        }
         Ok(())
+    }
+
+    fn replace_fallback_state(state: &mut FallbackState, bindings: Vec<FallbackBinding>) -> bool {
+        let release_push_to_talk = state.held.values().any(|id| *id == HOTKEY_PUSH_TO_TALK);
+        state.suppressed_until_up.extend(state.held.keys().copied());
+        state.held.clear();
+        state.bindings = bindings;
+        release_push_to_talk
+    }
+
+    fn suppress_physically_held_bindings<F>(state: &mut FallbackState, mut is_down: F)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        state.suppressed_until_up.extend(
+            state
+                .bindings
+                .iter()
+                .filter(|candidate| is_down(candidate.vk))
+                .map(|candidate| candidate.vk),
+        );
     }
 
     fn unregister_all() {
@@ -447,6 +621,94 @@ mod windows_impl {
         ] {
             let _ = unsafe { UnregisterHotKey(None, id) };
         }
+        let _ = set_fallback_bindings(Vec::new());
+    }
+
+    fn install_fallback_hook() -> Result<HHOOK, String> {
+        let module = unsafe { GetModuleHandleW(None) }
+            .map_err(|error| format!("実行モジュールを取得できません: {error}"))?;
+        unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(fallback_keyboard_proc),
+                HINSTANCE(module.0),
+                0,
+            )
+        }
+        .map_err(|error| format!("低レベルキーボードフックを開始できません: {error}"))
+    }
+
+    unsafe extern "system" fn fallback_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 {
+            let message = wparam.0 as u32;
+            let is_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+            let is_up = message == WM_KEYUP || message == WM_SYSKEYUP;
+            if is_down || is_up {
+                let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                if let Some(state) = FALLBACK_STATE.get() {
+                    if let Ok(mut state) = state.lock() {
+                        if let Some(event) = transition_fallback_key(
+                            &mut state,
+                            key.vkCode,
+                            is_down,
+                            modifiers_match,
+                        ) {
+                            if let (Some(sender), Some(event)) = (FALLBACK_EVENT_TX.get(), event) {
+                                let _ = sender.send(event);
+                            }
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam)
+    }
+
+    fn transition_fallback_key<M>(
+        state: &mut FallbackState,
+        vk: u32,
+        is_down: bool,
+        mut matches_modifiers: M,
+    ) -> Option<Option<FallbackEvent>>
+    where
+        M: FnMut(&HotkeyBinding) -> bool,
+    {
+        if is_down && state.suppressed_until_up.contains(&vk) {
+            return Some(None);
+        }
+        if !is_down && state.suppressed_until_up.remove(&vk) {
+            return Some(None);
+        }
+        if is_down && state.held.contains_key(&vk) {
+            return Some(None);
+        }
+        if !is_down {
+            let matched_id = state.held.remove(&vk)?;
+            return Some(
+                (matched_id == HOTKEY_PUSH_TO_TALK).then_some(FallbackEvent::Up(matched_id)),
+            );
+        }
+        let matched_id = state
+            .bindings
+            .iter()
+            .find(|candidate| candidate.vk == vk && matches_modifiers(&candidate.binding))
+            .map(|candidate| candidate.id)?;
+        state.held.insert(vk, matched_id);
+        Some(Some(FallbackEvent::Down(matched_id)))
+    }
+
+    fn modifiers_match(binding: &HotkeyBinding) -> bool {
+        let pressed = |key| unsafe { GetAsyncKeyState(key) < 0 };
+        binding.ctrl == pressed(VK_CONTROL.0 as i32)
+            && binding.alt == pressed(VK_MENU.0 as i32)
+            && binding.shift == pressed(VK_SHIFT.0 as i32)
+            && !pressed(VK_LWIN.0 as i32)
+            && !pressed(VK_RWIN.0 as i32)
     }
 
     fn modifiers(binding: &HotkeyBinding) -> HOT_KEY_MODIFIERS {
@@ -509,6 +771,241 @@ mod windows_impl {
         }
         tracing::warn!("push-to-talk release polling timed out (30s)");
         let _ = app.emit("hotkey://push-to-talk-up", ());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn binding(ctrl: bool, alt: bool, key: &str) -> HotkeyBinding {
+            HotkeyBinding {
+                ctrl,
+                alt,
+                shift: false,
+                key: key.to_string(),
+            }
+        }
+
+        #[test]
+        fn reserved_or_conflicting_shortcuts_use_hook_fallback() {
+            let ctrl_f1 = binding(true, false, "F1");
+            let alt_space = binding(false, true, "Space");
+            let regular = binding(true, false, "F8");
+            let entries = [(1, &ctrl_f1), (2, &alt_space), (3, &regular)];
+            let mut attempted = Vec::new();
+            let outcome = register_entries(
+                &entries,
+                true,
+                |id, _, _| {
+                    attempted.push(id);
+                    if id <= 2 {
+                        Err("already registered".to_string())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| panic!("successful registrations must not be rolled back"),
+            )
+            .unwrap();
+
+            assert_eq!(attempted, vec![1, 2, 3]);
+            assert_eq!(outcome.registered, vec![3]);
+            assert_eq!(
+                outcome
+                    .fallbacks
+                    .iter()
+                    .map(|candidate| (candidate.id, candidate.binding.display()))
+                    .collect::<Vec<_>>(),
+                vec![(1, "Ctrl + F1".to_string()), (2, "Alt + Space".to_string())]
+            );
+        }
+
+        #[test]
+        fn registration_failure_still_rolls_back_without_hook_fallback() {
+            let first = binding(true, false, "F1");
+            let second = binding(false, true, "Space");
+            let entries = [(1, &first), (2, &second)];
+            let mut unregistered = Vec::new();
+            let error = register_entries(
+                &entries,
+                false,
+                |id, _, _| {
+                    if id == 1 {
+                        Ok(())
+                    } else {
+                        Err("already registered".to_string())
+                    }
+                },
+                |id| unregistered.push(id),
+            )
+            .unwrap_err();
+
+            assert_eq!(unregistered, vec![1]);
+            assert!(error.contains("Alt + Space"));
+        }
+
+        #[test]
+        fn fallback_event_channel_preserves_ptt_release_after_a_burst() {
+            let (sender, receiver) = mpsc::channel();
+            for _ in 0..100 {
+                sender
+                    .send(FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW))
+                    .unwrap();
+            }
+            sender
+                .send(FallbackEvent::Down(HOTKEY_PUSH_TO_TALK))
+                .unwrap();
+            sender.send(FallbackEvent::Up(HOTKEY_PUSH_TO_TALK)).unwrap();
+
+            let events = receiver.try_iter().collect::<Vec<_>>();
+            assert_eq!(events.len(), 102);
+            assert!(matches!(
+                events.last(),
+                Some(FallbackEvent::Up(HOTKEY_PUSH_TO_TALK))
+            ));
+        }
+
+        #[test]
+        fn reconfiguration_releases_held_fallback_ptt_and_clears_held_keys() {
+            let mut state = FallbackState::default();
+            state.bindings = vec![FallbackBinding {
+                id: HOTKEY_PUSH_TO_TALK,
+                binding: binding(false, true, "Space"),
+                vk: 0x20,
+            }];
+            state.held.insert(0x20, HOTKEY_PUSH_TO_TALK);
+
+            assert!(replace_fallback_state(&mut state, Vec::new()));
+            assert!(state.held.is_empty());
+            assert!(state.bindings.is_empty());
+            assert_eq!(state.suppressed_until_up, HashSet::from([0x20]));
+            assert!(!replace_fallback_state(&mut state, Vec::new()));
+        }
+
+        #[test]
+        fn reconfiguration_suppresses_repeat_until_the_physical_key_is_released() {
+            let fallback = FallbackBinding {
+                id: HOTKEY_HANDS_FREE_RAW,
+                binding: binding(false, true, "Space"),
+                vk: 0x20,
+            };
+            let mut state = FallbackState {
+                bindings: vec![fallback.clone()],
+                ..Default::default()
+            };
+
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |_| true),
+                Some(Some(FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW)))
+            ));
+            assert!(!replace_fallback_state(&mut state, vec![fallback.clone()]));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |_| true),
+                Some(None)
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, false, |_| true),
+                Some(None)
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |_| true),
+                Some(Some(FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW)))
+            ));
+        }
+
+        #[test]
+        fn held_key_repeat_stays_consumed_after_its_modifier_is_released() {
+            let mut state = FallbackState {
+                bindings: vec![FallbackBinding {
+                    id: HOTKEY_HANDS_FREE_RAW,
+                    binding: binding(false, true, "Space"),
+                    vk: 0x20,
+                }],
+                ..Default::default()
+            };
+
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |binding| binding.alt),
+                Some(Some(FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW)))
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |_| false),
+                Some(None)
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, false, |_| false),
+                Some(None)
+            ));
+            assert!(state.held.is_empty());
+        }
+
+        #[test]
+        fn held_key_cannot_retrigger_a_different_binding_for_the_same_vk() {
+            let mut state = FallbackState {
+                bindings: vec![
+                    FallbackBinding {
+                        id: HOTKEY_HANDS_FREE_RAW,
+                        binding: binding(false, true, "Space"),
+                        vk: 0x20,
+                    },
+                    FallbackBinding {
+                        id: HOTKEY_HANDS_FREE_POLISH,
+                        binding: binding(true, false, "Space"),
+                        vk: 0x20,
+                    },
+                ],
+                ..Default::default()
+            };
+
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |binding| binding.alt),
+                Some(Some(FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW)))
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |binding| binding.ctrl),
+                Some(None)
+            ));
+            assert_eq!(state.held, HashMap::from([(0x20, HOTKEY_HANDS_FREE_RAW)]));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, false, |_| false),
+                Some(None)
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x20, true, |binding| binding.ctrl),
+                Some(Some(FallbackEvent::Down(HOTKEY_HANDS_FREE_POLISH)))
+            ));
+        }
+
+        #[test]
+        fn newly_fallback_key_held_during_reconfiguration_waits_for_key_up() {
+            let mut state = FallbackState::default();
+            let fallback = FallbackBinding {
+                id: HOTKEY_HANDS_FREE_RAW,
+                binding: binding(true, false, "F1"),
+                vk: 0x70,
+            };
+
+            assert!(!replace_fallback_state(&mut state, vec![fallback]));
+            suppress_physically_held_bindings(&mut state, |vk| vk == 0x70);
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x70, true, |_| true),
+                Some(None)
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x70, false, |_| true),
+                Some(None)
+            ));
+            assert!(matches!(
+                transition_fallback_key(&mut state, 0x70, true, |_| true),
+                Some(Some(FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW)))
+            ));
+        }
+
+        #[test]
+        fn fallback_hook_installs_with_the_executable_module_handle() {
+            let hook = install_fallback_hook().unwrap();
+            unsafe { UnhookWindowsHookEx(hook) }.unwrap();
+        }
     }
 }
 
@@ -597,37 +1094,5 @@ mod tests {
             binding("M"),
         );
         assert!(set.validate_and_normalize().is_ok());
-    }
-
-    #[test]
-    fn failed_reconfiguration_unregisters_partial_next_and_restores_previous_set() {
-        let current = HotkeySet::new(
-            binding("F4"),
-            binding("F6"),
-            binding("F7"),
-            binding("F8"),
-            binding("F9"),
-        );
-        let next = HotkeySet::new(
-            binding("F9"),
-            binding("F10"),
-            binding("F11"),
-            binding("F12"),
-            binding("F13"),
-        );
-        let mut unregister_calls = 0;
-        let mut registered_first_keys = Vec::new();
-        let result =
-            replace_registered_set(&current, &next, &mut || unregister_calls += 1, &mut |set| {
-                registered_first_keys.push(set.push_to_talk.key.clone());
-                if set == &next {
-                    Err("next failed".to_string())
-                } else {
-                    Ok(())
-                }
-            });
-        assert_eq!(result.unwrap_err(), "next failed");
-        assert_eq!(unregister_calls, 2);
-        assert_eq!(registered_first_keys, vec!["F9", "F4"]);
     }
 }

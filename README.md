@@ -29,10 +29,11 @@ KoeType は、個人が安全に BYOK で使える音声入力アプリの実装
   - WASAPI 録音
   - 録音レベル表示
 - OpenAI 互換 ASR
-  - `gpt-realtime-whisper` を基本設定
+  - 新規設定は `gpt-transcribe`。既存のモデル選択は維持（[認識品質・速度・料金の比較手順](docs/asr-model-comparison.md)）
   - Realtime final が取れない場合の batch ASR フォールバック
   - 言語ヒントを Auto・日本語・英語から選択（Auto は言語指定を送信しない）
 - Polish
+  - 新規設定は `gpt-5.6-terra`。途中で打ち切られた整形結果は採用しない
   - Slack風、メール風、メモ風、AIプロンプト風、技術メモ風のプリセット
   - カスタム指示
   - 前面アプリ情報を使った軽い文体補助

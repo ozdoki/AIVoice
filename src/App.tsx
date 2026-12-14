@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { Dismiss20Regular, Settings24Regular } from "@fluentui/react-icons";
 import { ModeSwitch } from "./components/ModeSwitch";
 import { OnboardingPanel } from "./components/OnboardingPanel";
@@ -71,9 +71,11 @@ function App() {
   }, [mode]);
 
   useEffect(() => {
+    if (recordingState !== "recording") return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 250);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [recordingState]);
 
   useEffect(() => {
     if (!isTauri) return;
@@ -125,7 +127,7 @@ function App() {
           setRecordingState(state);
           setSessionPhase(phase ?? (state === "recording" ? "recording" : state === "processing" ? "transcribing" : "idle"));
           if (state === "recording") {
-            setRecordingStartedAt(Date.now());
+            setRecordingStartedAt(phase === "preparing" ? null : Date.now());
             setLastPolishState(null);
             setLastHistoryId(null);
             if (error) setLastError(error);
@@ -149,6 +151,7 @@ function App() {
           }
         }),
         listen<{ phase: SessionPhase }>("session://phase-changed", (event) => {
+          if (event.payload.phase === "recording") setRecordingStartedAt(Date.now());
           setSessionPhase(event.payload.phase);
         }),
         listen("hotkey://push-to-talk-down", () => {
@@ -225,6 +228,8 @@ function App() {
         offs.forEach((off) => off());
       } else {
         unlisteners = offs;
+        // 計測通知の失敗で登録済みのショートカットを無効にしない。
+        void emit("hotkey://listeners-ready").catch(() => {});
       }
     };
 
@@ -276,7 +281,7 @@ function App() {
             polishPreset={lastPolishPreset}
             correctionLearningMode={settings.correction_learning_mode}
             correctionLearningMultiDiffEnabled={settings.correction_learning_multi_diff_enabled}
-            elapsedMs={recordingStartedAt ? now - recordingStartedAt : 0}
+            elapsedMs={recordingStartedAt ? Math.max(0, now - recordingStartedAt) : 0}
             pushToTalk={settings.push_to_talk_hotkey}
             handsFreeRaw={settings.hands_free_raw_hotkey}
             handsFreePolish={settings.hands_free_polish_hotkey}
@@ -345,6 +350,7 @@ function App() {
           settings={settings}
           recordingState={recordingState}
           sessionPhase={sessionPhase}
+          sessionError={lastError}
           onSettingsSaved={(next) => {
             setSettings(next);
             setMode(next.mode);

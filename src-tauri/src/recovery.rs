@@ -112,6 +112,7 @@ pub struct WavInfo {
 
 pub struct WavRecorder {
     file: File,
+    packet: Vec<u8>,
     data_size: u32,
     sample_rate: u32,
     channels: u16,
@@ -375,6 +376,7 @@ pub fn claim_retry(
     id: &str,
     info: WavInfo,
 ) -> anyhow::Result<RecoverySessionMeta> {
+    ensure_recorded_frames(&info)?;
     let _guard = meta_lock();
     let mut meta = load_meta(app, id)?;
     if matches!(meta.status, RecoveryStatus::Transcribing) {
@@ -501,7 +503,7 @@ pub fn list_sessions(
             if let Ok(info) = repair_wav_header(&wav) {
                 meta.sample_rate.get_or_insert(info.sample_rate);
                 meta.channels.get_or_insert(info.channels);
-                meta.frame_count.get_or_insert(info.frame_count);
+                meta.frame_count = Some(info.frame_count);
                 if meta.duration_ms == 0 {
                     meta.duration_ms = info.duration_ms;
                 }
@@ -540,6 +542,7 @@ fn summary_from_meta(meta: &RecoverySessionMeta, has_audio: bool) -> RecoverySes
         has_audio,
         can_retry: meta.operation_kind == OperationKind::Dictation
             && has_audio
+            && meta.frame_count.is_some_and(|count| count > 0)
             && meta.sample_rate.is_some()
             && meta.channels.is_some(),
         operation_kind: meta.operation_kind,
@@ -594,6 +597,7 @@ impl WavRecorder {
         file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
+            packet: Vec::new(),
             data_size: 0,
             sample_rate,
             channels,
@@ -601,26 +605,31 @@ impl WavRecorder {
     }
 
     pub fn write_f32_samples(&mut self, samples: &[f32]) -> anyhow::Result<()> {
-        for sample in samples {
+        self.packet.clear();
+        self.packet.extend(samples.iter().flat_map(|sample| {
             let value = (*sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
-            self.file.write_all(&value.to_le_bytes())?;
-            self.data_size = self.data_size.saturating_add(2);
-        }
-        Ok(())
+            value.to_le_bytes()
+        }));
+        self.write_packet()
     }
 
     pub fn write_i16_samples(&mut self, samples: &[i16]) -> anyhow::Result<()> {
-        for sample in samples {
-            self.file.write_all(&sample.to_le_bytes())?;
-            self.data_size = self.data_size.saturating_add(2);
-        }
-        Ok(())
+        self.packet.clear();
+        self.packet
+            .extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        self.write_packet()
     }
 
     pub fn write_silence(&mut self, sample_count: usize) -> anyhow::Result<()> {
-        let bytes = vec![0u8; sample_count.saturating_mul(2)];
-        self.file.write_all(&bytes)?;
-        self.data_size = self.data_size.saturating_add(bytes.len() as u32);
+        self.packet.clear();
+        self.packet.resize(sample_count.saturating_mul(2), 0);
+        self.write_packet()
+    }
+
+    fn write_packet(&mut self) -> anyhow::Result<()> {
+        // Keep each completed packet recoverable even if finalize never runs.
+        self.file.write_all(&self.packet)?;
+        self.data_size = self.data_size.saturating_add(self.packet.len() as u32);
         Ok(())
     }
 
@@ -671,6 +680,14 @@ pub fn read_wav_info(path: &Path) -> anyhow::Result<WavInfo> {
     })
 }
 
+fn ensure_recorded_frames(info: &WavInfo) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        info.frame_count > 0,
+        "録音データが空のため再実行できません。"
+    );
+    Ok(())
+}
+
 pub fn repair_wav_header(path: &Path) -> anyhow::Result<WavInfo> {
     let info = read_wav_info(path)?;
     let actual_data_size = fs::metadata(path)?.len().saturating_sub(44) as u32;
@@ -712,6 +729,27 @@ mod tests {
     }
 
     #[test]
+    fn header_only_recordings_cannot_be_retried_but_one_frame_can() {
+        let path = test_dir("empty-retry").join("audio.wav");
+        let mut meta: RecoverySessionMeta = serde_json::from_value(serde_json::json!({
+            "id": "rec-1-2", "created_at": 1, "updated_at": 1, "mode": "raw",
+            "trigger": "manual", "status": "failed", "sample_rate": 16000,
+            "channels": 1, "frame_count": null, "duration_ms": 0,
+            "raw_text": "", "final_text": "", "error": null, "history_id": null
+        }))
+        .unwrap();
+        for frames in [0, 1] {
+            let mut writer = WavRecorder::create(&path, 16_000, 1).unwrap();
+            writer.write_silence(frames).unwrap();
+            writer.finalize().unwrap();
+            let info = repair_wav_header(&path).unwrap();
+            meta.frame_count = Some(info.frame_count);
+            assert_eq!(ensure_recorded_frames(&info).is_ok(), frames > 0);
+            assert_eq!(summary_from_meta(&meta, true).can_retry, frames > 0);
+        }
+    }
+
+    #[test]
     fn wav_recorder_writes_header_and_duration() {
         let dir = test_dir("wav");
         let path = dir.join("audio.wav");
@@ -722,6 +760,28 @@ mod tests {
         assert_eq!(info.channels, 1);
         assert_eq!(info.frame_count, 4);
         assert_eq!(read_wav_info(&path).unwrap().frame_count, 4);
+    }
+
+    #[test]
+    fn packet_writes_preserve_pcm_and_allow_repair_before_finalize() {
+        let dir = test_dir("packets");
+        let path = dir.join("audio.wav");
+        let mut writer = WavRecorder::create(&path, 48_000, 2).unwrap();
+        let pcm: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        writer.write_i16_samples(&pcm).unwrap();
+        writer.write_f32_samples(&[-2.0, -1.0, 0.5, 2.0]).unwrap();
+        writer.write_silence(2).unwrap();
+        writer.write_i16_samples(&[]).unwrap();
+        drop(writer);
+
+        let mut expected: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        expected.extend_from_slice(&[0, 128, 1, 128, 255, 63, 255, 127, 0, 0, 0, 0]);
+        assert_eq!(&fs::read(&path).unwrap()[44..], expected);
+        let info = repair_wav_header(&path).unwrap();
+        assert_eq!(info.frame_count, expected.len() / 4);
+        let wav = fs::read(&path).unwrap();
+        assert_eq!(&wav[40..44], &(expected.len() as u32).to_le_bytes());
+        assert_eq!(&wav[44..], expected);
     }
 
     #[test]

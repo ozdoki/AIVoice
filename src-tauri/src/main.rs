@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use aivoice::{commands, context, hotkey, local_data, settings, state::AppState, tray};
-use tauri::{LogicalPosition, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{LogicalPosition, Manager, WebviewWindowBuilder, WindowEvent};
 
 fn startup_debug(message: &str) {
     let path = std::env::temp_dir().join("aivoice-startup-debug.log");
@@ -17,24 +17,18 @@ fn startup_debug(message: &str) {
 }
 
 fn main() {
+    let startup = std::time::Instant::now();
+    #[cfg(debug_assertions)]
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("off,koetype_perf=info")
+        .try_init();
     startup_debug("main: start");
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
         .manage(AppState::default())
-        .setup(|app| {
+        .setup(move |app| {
             startup_debug("setup: start");
-            if app.get_webview_window("main").is_none() {
-                startup_debug("setup: main missing, building");
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .title("KoeType")
-                    .inner_size(400.0, 600.0)
-                    .resizable(true)
-                    .visible(true)
-                    .build()?;
-                startup_debug("setup: main built");
-            } else {
-                startup_debug("setup: main exists");
-            }
+            let settings_started = std::time::Instant::now();
             // 永続ストアから設定を読み込んで AppState に反映
             let loaded_settings = settings::load(&app.handle()).unwrap_or_default();
             let loaded_dictionary = local_data::load_dictionary(&app.handle()).unwrap_or_default();
@@ -44,6 +38,34 @@ fn main() {
                 *state.settings.blocking_lock() = loaded_settings.clone();
                 *state.dictionary_words.blocking_lock() = loaded_dictionary;
             }
+            tracing::info!(
+                target: "koetype_perf",
+                settings_and_dictionary_ms = settings_started.elapsed().as_millis() as u64,
+                "startup state loaded"
+            );
+            #[cfg(debug_assertions)]
+            {
+                use tauri::Listener;
+                app.once("hotkey://listeners-ready", move |_| {
+                    tracing::info!(
+                        target: "koetype_perf",
+                        hotkey_listeners_ms = startup.elapsed().as_millis() as u64,
+                        "main window hotkey listeners ready"
+                    );
+                });
+            }
+            // 初回の IPC が既定値を読まないよう、設定の反映後に画面を作成する。
+            for window_config in &app.config().app.windows {
+                let build_started = std::time::Instant::now();
+                WebviewWindowBuilder::from_config(app.handle(), window_config)?.build()?;
+                tracing::info!(
+                    target: "koetype_perf",
+                    main_window = window_config.label == "main",
+                    window_build_ms = build_started.elapsed().as_millis() as u64,
+                    "startup webview built"
+                );
+            }
+            startup_debug("setup: windows built after settings");
             // グローバルホットキーを登録
             hotkey::register_hotkeys(
                 &app.handle(),
@@ -55,6 +77,11 @@ fn main() {
                     loaded_settings.voice_edit_selected_hotkey,
                 ),
             )?;
+            tracing::info!(
+                target: "koetype_perf",
+                hotkey_setup_ms = startup.elapsed().as_millis() as u64,
+                "hotkey registration attempted"
+            );
             // システムトレイを作成
             tray::create(&app.handle())?;
             if let Some(window) = app.get_webview_window("main") {
