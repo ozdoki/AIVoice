@@ -15,15 +15,7 @@ import {
 import { shouldClearFloatingBarTerminalTimer } from "../floatingBarTimerPolicy";
 import { runFloatingBarTerminalPresentation } from "../floatingBarTerminalController";
 
-interface SessionUiEvent {
-  state: RecordingState;
-  mode: Mode;
-  polish_preset?: PolishPreset | null;
-  phase?: SessionPhase;
-  final_text: string | null;
-  history_id: string | null;
-  error: string | null;
-}
+import { listenToSession } from "../sessionEvents";
 
 interface LiveTranscriptStatusEvent {
   state: string;
@@ -86,6 +78,8 @@ export function FloatingBar() {
   const [recordingStartedAt, setRecordingStartedAt] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const settingsRef = useRef(defaultSettings);
   const [activePolishPreset, setActivePolishPreset] = useState<PolishPreset>(
     defaultSettings.polish_preset
   );
@@ -129,13 +123,19 @@ export function FloatingBar() {
 
     invoke<AppSettings>("get_settings")
       .then((loaded) => {
+        if (disposed || settingsRef.current !== defaultSettings) return;
+        settingsRef.current = loaded;
         setSettings(loaded);
         setMode(loaded.mode);
+        setSettingsReady(true);
       })
       .catch((error) => console.error(error));
 
     listen<AppSettings>("settings://changed", (event) => {
+      if (disposed) return;
+      settingsRef.current = event.payload;
       setSettings(event.payload);
+      setSettingsReady(true);
       setMode(event.payload.mode);
       setActivePolishPreset(event.payload.polish_preset);
       if (!event.payload.show_floating_bar) {
@@ -151,17 +151,19 @@ export function FloatingBar() {
     };
   }, []);
 
-  // セッション状態リスナー
+  // 保存された表示設定が分かってから同期する。
   useEffect(() => {
-    if (!isTauri) return;
+    if (!isTauri || !settingsReady) return;
 
     const win = getCurrentWindow();
     let unlistener: (() => void) | undefined;
     let disposed = false;
 
-    listen<SessionUiEvent>("session://state-changed", async (event) => {
+    listenToSession(async (payload) => {
+      if (disposed) return;
+      const settings = settingsRef.current;
       const eventEpoch = ++sessionEventEpochRef.current;
-      const { state, mode: newMode, phase: nextPhase, polish_preset } = event.payload;
+      const { state, mode: newMode, phase: nextPhase, polish_preset } = payload;
       if (
         shouldClearFloatingBarTerminalTimer("new_session_event") &&
         terminalHideTimerRef.current !== null
@@ -177,7 +179,7 @@ export function FloatingBar() {
       setPhase(nextPhase ?? (state === "recording" ? "recording" : state === "processing" ? "transcribing" : "idle"));
 
       if (state === "recording" && settings.show_floating_bar) {
-        setRecordingStartedAt(nextPhase === "preparing" ? null : Date.now());
+        setRecordingStartedAt(nextPhase === "preparing" ? null : Date.now() - (payload.elapsed_ms ?? 0));
         setLiveTranscript("");
         setLiveTranscriptError("");
         setLongAudioProgress(null);
@@ -190,10 +192,12 @@ export function FloatingBar() {
             )
           );
         } catch { /* モニター取得失敗時はデフォルト位置 */ }
-        if (disposed || sessionEventEpochRef.current !== eventEpoch) return;
+        if (disposed || sessionEventEpochRef.current !== eventEpoch || !settingsRef.current.show_floating_bar) return;
         await win.show();
       } else if (state === "recording") {
         await win.hide();
+      } else if (state === "processing" && settings.show_floating_bar) {
+        await win.show();
       } else if (state === "idle") {
         levelRef.current = 0;
         setDisplayLevel(0);
@@ -208,7 +212,7 @@ export function FloatingBar() {
         ) {
           await runFloatingBarTerminalPresentation({
             epoch: eventEpoch,
-            isCurrent: (captured) => !disposed && sessionEventEpochRef.current === captured,
+            isCurrent: (captured) => !disposed && settingsRef.current.show_floating_bar && sessionEventEpochRef.current === captured,
             resize: async () => {
               try {
                 await resizeAndPositionFloatingWindow(getFloatingBarHeight(false, newMode, false));
@@ -226,18 +230,19 @@ export function FloatingBar() {
           await win.hide();
         }
       }
-    }).then((off) => { if (disposed) off(); else unlistener = off; });
+    }, (phase) => {
+      if (disposed) return;
+      if (phase === "recording") setRecordingStartedAt(Date.now());
+      setPhase(phase);
+    }, console.error).then((off) => {
+      if (disposed) off(); else unlistener = off;
+    }).catch(console.error);
 
     return () => {
       disposed = true;
       unlistener?.();
-      // 設定変更によるlistener再登録ではterminal hide timerを維持する。
     };
-  }, [
-    settings.polish_preset,
-    settings.show_floating_bar,
-    settings.show_live_transcript_in_floating_bar,
-  ]);
+  }, [settingsReady]);
 
   useEffect(() => {
     if (!isTauri || recordingState !== "recording" || !settings.show_floating_bar) return;
@@ -296,22 +301,6 @@ export function FloatingBar() {
       setLongAudioProgress(event.payload);
     }).then((unlisten) => { if (disposed) unlisten(); else off = unlisten; });
     return () => { disposed = true; off?.(); };
-  }, []);
-
-  useEffect(() => {
-    if (!isTauri) return;
-    let phaseOff: (() => void) | undefined;
-    let disposed = false;
-
-    listen<{ phase: SessionPhase }>("session://phase-changed", (event) => {
-      if (event.payload.phase === "recording") setRecordingStartedAt(Date.now());
-      setPhase(event.payload.phase);
-    }).then((off) => { if (disposed) off(); else phaseOff = off; });
-
-    return () => {
-      disposed = true;
-      phaseOff?.();
-    };
   }, []);
 
   // 音量レベルリスナー（60fps でスムーズに追従）

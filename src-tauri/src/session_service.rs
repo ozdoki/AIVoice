@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::watch;
 
 use crate::{
@@ -69,6 +69,18 @@ struct PhaseEvent {
 
 pub(crate) fn emit_phase(app: Option<&tauri::AppHandle>, phase: &str) {
     if let Some(app) = app {
+        if let Some(active) = app
+            .state::<AppState>()
+            .active_recording
+            .lock()
+            .unwrap()
+            .as_mut()
+        {
+            active.phase = phase.to_string();
+            if phase == "recording" {
+                active.ready_since = Some(Instant::now());
+            }
+        }
         let _ = app.emit(
             "session://phase-changed",
             PhaseEvent {
@@ -92,6 +104,7 @@ pub async fn start_session_inner(
     correction_snapshot: corrections::CorrectionSessionSnapshot,
     language_mode: LanguageMode,
     target_window: Option<crate::context::FocusedWindowTarget>,
+    ptt_held: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
     let mut session = state.session.lock().await;
     if session.is_some() {
@@ -101,11 +114,12 @@ pub async fn start_session_inner(
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let device_id = state.settings.lock().await.device_id.clone();
-    let input = audio::new_input(
+    let input = audio::new_input_guarded(
         device_id.as_deref(),
         level_tx,
         chunk_tx,
         recovery_audio_path,
+        ptt_held,
     );
     let capture_task = tokio::task::spawn_blocking(move || input.capture_blocking(stop_rx));
 
@@ -630,6 +644,7 @@ mod tests {
             "notepad.exe".to_string(),
             corrections::CorrectionSessionSnapshot::default(),
             LanguageMode::Auto,
+            None,
             None,
         )
         .await

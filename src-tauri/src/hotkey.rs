@@ -156,15 +156,15 @@ mod windows_impl {
         sync::{
             atomic::{AtomicBool, Ordering},
             mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
-            Mutex, OnceLock,
+            Arc, Mutex, OnceLock,
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use tauri::{AppHandle, Emitter, Manager};
     use windows::Win32::{
         Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
@@ -180,6 +180,10 @@ mod windows_impl {
     };
 
     use super::{HotkeyBinding, HotkeySet};
+    use crate::{
+        commands::{handle_recording_key, RecordingKey},
+        state::{AppState, Mode},
+    };
 
     const HOTKEY_PUSH_TO_TALK: i32 = 1;
     const HOTKEY_HANDS_FREE_RAW: i32 = 2;
@@ -189,9 +193,8 @@ mod windows_impl {
     const HOTKEY_CANCEL_RECORDING: i32 = 6;
 
     static MANAGER: OnceLock<HotkeyManager> = OnceLock::new();
-    static PTT_POLLING: AtomicBool = AtomicBool::new(false);
     static FALLBACK_STATE: OnceLock<Mutex<FallbackState>> = OnceLock::new();
-    static FALLBACK_EVENT_TX: OnceLock<Sender<FallbackEvent>> = OnceLock::new();
+    static FALLBACK_EVENT_TX: OnceLock<Sender<HookInput>> = OnceLock::new();
 
     #[derive(Debug, Clone)]
     struct FallbackBinding {
@@ -211,12 +214,40 @@ mod windows_impl {
         bindings: Vec<FallbackBinding>,
         held: HashMap<u32, i32>,
         suppressed_until_up: HashSet<u32>,
+        ptt_held: Option<Arc<AtomicBool>>,
     }
 
     #[derive(Clone, Copy)]
     enum FallbackEvent {
         Down(i32),
         Up(i32),
+    }
+
+    struct HookInput {
+        event: FallbackEvent,
+        time: u32,
+        held: Option<Arc<AtomicBool>>,
+    }
+
+    impl FallbackState {
+        // フックから戻る前に離鍵を伝える。ワーカーが入力を取り出すまで待たない。
+        fn capture(&mut self, event: FallbackEvent, time: u32) -> HookInput {
+            let held = match event {
+                FallbackEvent::Down(HOTKEY_PUSH_TO_TALK) => {
+                    let held = Arc::new(AtomicBool::new(true));
+                    self.ptt_held = Some(held.clone());
+                    Some(held)
+                }
+                FallbackEvent::Up(HOTKEY_PUSH_TO_TALK) => {
+                    if let Some(held) = self.ptt_held.take() {
+                        held.store(false, Ordering::Release);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            HookInput { event, time, held }
+        }
     }
 
     enum WorkerCommand {
@@ -237,13 +268,16 @@ mod windows_impl {
     pub fn install(app: &AppHandle, bindings: HotkeySet) -> anyhow::Result<()> {
         let (command_tx, command_rx) = mpsc::sync_channel::<WorkerCommand>(8);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let (fallback_event_tx, fallback_event_rx) = mpsc::channel::<FallbackEvent>();
+        let (fallback_event_tx, fallback_event_rx) = mpsc::channel::<HookInput>();
         FALLBACK_STATE
             .set(Mutex::new(FallbackState::default()))
             .map_err(|_| anyhow::anyhow!("hotkey fallback state already initialized"))?;
         FALLBACK_EVENT_TX
             .set(fallback_event_tx)
             .map_err(|_| anyhow::anyhow!("hotkey fallback channel already initialized"))?;
+        MANAGER
+            .set(HotkeyManager { command_tx })
+            .map_err(|_| anyhow::anyhow!("hotkey manager already initialized"))?;
         let app_handle = app.clone();
 
         std::thread::spawn(move || {
@@ -252,9 +286,6 @@ mod windows_impl {
         let initial_result = init_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("hotkey worker initialization failed"))?;
-        MANAGER
-            .set(HotkeyManager { command_tx })
-            .map_err(|_| anyhow::anyhow!("hotkey manager already initialized"))?;
         tracing::info!(
             target: "koetype_perf",
             hotkey_registration_ok = initial_result.is_ok(),
@@ -305,7 +336,7 @@ mod windows_impl {
     fn worker_loop(
         app: AppHandle,
         command_rx: Receiver<WorkerCommand>,
-        fallback_event_rx: Receiver<FallbackEvent>,
+        fallback_event_rx: Receiver<HookInput>,
         initial: HotkeySet,
         init_tx: SyncSender<Result<(), String>>,
     ) {
@@ -336,6 +367,8 @@ mod windows_impl {
             );
         }
 
+        // 録音側はEscape登録の応答をこのスレッドから受け取るため、ここでは待たない。
+        let mut keys = RecordingKeys::new(&app);
         let mut msg = MSG::default();
         loop {
             loop {
@@ -364,50 +397,48 @@ mod windows_impl {
                 }
             }
 
-            while let Ok(event) = fallback_event_rx.try_recv() {
-                dispatch_fallback_event(&app, event);
-            }
-
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            loop {
+                // PeekMessageW中にもキーボードフックが呼ばれる。
+                let has_message =
+                    unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
+                while let Ok(input) = fallback_event_rx.try_recv() {
+                    dispatch_key(&app, &mut keys, input, None);
+                }
+                if !has_message {
+                    break;
+                }
                 if msg.message != WM_HOTKEY {
                     continue;
                 }
-                match msg.wParam.0 as i32 {
-                    HOTKEY_PUSH_TO_TALK => {
-                        let _ = app.emit("hotkey://push-to-talk-down", ());
-                        if !PTT_POLLING.swap(true, Ordering::AcqRel) {
-                            let app_release = app.clone();
-                            let vk = virtual_key(&current.push_to_talk).unwrap_or_default() as i32;
-                            std::thread::spawn(move || {
-                                poll_key_release(&app_release, vk);
-                                PTT_POLLING.store(false, Ordering::Release);
-                            });
-                        }
-                    }
-                    HOTKEY_HANDS_FREE_RAW => {
-                        let _ = app.emit("hotkey://hands-free-raw-toggle", ());
-                    }
-                    HOTKEY_HANDS_FREE_POLISH => {
-                        let _ = app.emit("hotkey://hands-free-polish-toggle", ());
-                    }
-                    HOTKEY_LEARN_SELECTED => {
-                        let _ = app.emit("hotkey://learn-selected", ());
-                    }
-                    HOTKEY_VOICE_EDIT_SELECTED => {
-                        let _ = app.emit("hotkey://voice-edit-selected", ());
-                    }
-                    HOTKEY_CANCEL_RECORDING if cancel_registered => {
-                        // 一回の押下で先に解除する。長押し・連打による重複イベントを防ぐ。
+                let id = msg.wParam.0 as i32;
+                if id == HOTKEY_CANCEL_RECORDING {
+                    if cancel_registered {
                         let _ = unsafe { UnregisterHotKey(None, HOTKEY_CANCEL_RECORDING) };
                         cancel_registered = false;
-                        // イベント配送より先にバックエンドから見える意図を立てる。
-                        // PTT-up等がsession_actionを先に取得しても通常停止を優先させない。
-                        app.state::<crate::state::AppState>().request_cancellation();
-                        let _ = app.emit("hotkey://cancel-recording", ());
+                        let state = app.state::<AppState>();
+                        // 停止が先にキューに入っていても、処理確定前ならEscapeを優先する。
+                        if state.request_cancellation() {
+                            keys.send(state.shortcut_epoch(), RecordingKey::Cancel);
+                        }
                     }
-                    _ => {}
+                } else {
+                    let poll = (id == HOTKEY_PUSH_TO_TALK)
+                        .then(|| virtual_key(&current.push_to_talk).unwrap_or_default() as i32);
+                    let held = poll
+                        .map(|vk| Arc::new(AtomicBool::new(unsafe { GetAsyncKeyState(vk) < 0 })));
+                    dispatch_key(
+                        &app,
+                        &mut keys,
+                        HookInput {
+                            event: FallbackEvent::Down(id),
+                            time: msg.time,
+                            held,
+                        },
+                        poll,
+                    );
                 }
             }
+            keys.poll_release(|vk| unsafe { GetAsyncKeyState(vk) < 0 });
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -417,19 +448,104 @@ mod windows_impl {
         }
     }
 
-    fn dispatch_fallback_event(app: &AppHandle, event: FallbackEvent) {
-        match event {
+    struct Press {
+        held: Arc<AtomicBool>,
+        epoch: u64,
+        poll: Option<(i32, Instant)>,
+    }
+
+    struct RecordingKeys {
+        tx: tokio::sync::mpsc::UnboundedSender<(u64, RecordingKey)>,
+        press: Option<Press>,
+    }
+
+    impl RecordingKeys {
+        fn new(app: &AppHandle) -> Self {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                while let Some((epoch, key)) = rx.recv().await {
+                    if let Err(error) = handle_recording_key(&app, &state, epoch, key).await {
+                        let _ = app.emit("hotkey://recording-error", error);
+                    }
+                }
+            });
+            Self { tx, press: None }
+        }
+
+        fn send(&self, epoch: u64, key: RecordingKey) {
+            if self.tx.send((epoch, key)).is_err() {
+                tracing::error!("recording hotkey handler stopped");
+            }
+        }
+
+        fn down(&mut self, epoch: u64, poll: Option<i32>, held: Arc<AtomicBool>) {
+            if self.press.is_some() {
+                return;
+            }
+            self.press = Some(Press {
+                held: held.clone(),
+                epoch,
+                poll: poll.map(|vk| (vk, Instant::now() + Duration::from_secs(30))),
+            });
+            self.send(epoch, RecordingKey::PushDown(Some(held)));
+        }
+
+        fn up(&mut self) {
+            if let Some(press) = self.press.take() {
+                press.held.store(false, Ordering::Release);
+                // 既存の通常登録だけ、録音末尾の30msを残す。開始可否には即座に反映済み。
+                let tail = press
+                    .poll
+                    .map(|_| Instant::now() + Duration::from_millis(30));
+                self.send(press.epoch, RecordingKey::PushUp(tail));
+            }
+        }
+
+        fn poll_release(&mut self, is_down: impl FnOnce(i32) -> bool) {
+            if let Some((vk, deadline)) = self.press.as_ref().and_then(|p| p.poll) {
+                if !is_down(vk) || Instant::now() >= deadline {
+                    self.up();
+                }
+            }
+        }
+    }
+
+    // MSG.time と KBDLLHOOKSTRUCT.time は32bit。現在時刻との差から折り返しを解決する。
+    fn after_last_session(time: u32, now: u64, epoch: u64) -> bool {
+        let age = (now as u32).wrapping_sub(time);
+        epoch == 0 || now.saturating_sub(u64::from(age)) > epoch
+    }
+
+    fn dispatch_key(
+        app: &AppHandle,
+        keys: &mut RecordingKeys,
+        input: HookInput,
+        poll: Option<i32>,
+    ) {
+        let epoch = app.state::<AppState>().shortcut_epoch();
+        if matches!(
+            input.event,
+            FallbackEvent::Down(
+                HOTKEY_PUSH_TO_TALK | HOTKEY_HANDS_FREE_RAW | HOTKEY_HANDS_FREE_POLISH
+            )
+        ) && !after_last_session(input.time, unsafe { GetTickCount64() }, epoch)
+        {
+            return;
+        }
+        match input.event {
             FallbackEvent::Down(HOTKEY_PUSH_TO_TALK) => {
-                let _ = app.emit("hotkey://push-to-talk-down", ());
+                if let Some(held) = input.held {
+                    keys.down(epoch, poll, held);
+                }
             }
-            FallbackEvent::Up(HOTKEY_PUSH_TO_TALK) => {
-                let _ = app.emit("hotkey://push-to-talk-up", ());
-            }
+            FallbackEvent::Up(HOTKEY_PUSH_TO_TALK) => keys.up(),
             FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW) => {
-                let _ = app.emit("hotkey://hands-free-raw-toggle", ());
+                keys.send(epoch, RecordingKey::Toggle(Mode::Raw))
             }
             FallbackEvent::Down(HOTKEY_HANDS_FREE_POLISH) => {
-                let _ = app.emit("hotkey://hands-free-polish-toggle", ());
+                keys.send(epoch, RecordingKey::Toggle(Mode::Polish))
             }
             FallbackEvent::Down(HOTKEY_LEARN_SELECTED) => {
                 let _ = app.emit("hotkey://learn-selected", ());
@@ -579,7 +695,7 @@ mod windows_impl {
         });
         if release_push_to_talk {
             if let Some(sender) = FALLBACK_EVENT_TX.get() {
-                let _ = sender.send(FallbackEvent::Up(HOTKEY_PUSH_TO_TALK));
+                let _ = sender.send(state.capture(FallbackEvent::Up(HOTKEY_PUSH_TO_TALK), 0));
             }
         }
         Ok(())
@@ -658,7 +774,7 @@ mod windows_impl {
                             modifiers_match,
                         ) {
                             if let (Some(sender), Some(event)) = (FALLBACK_EVENT_TX.get(), event) {
-                                let _ = sender.send(event);
+                                let _ = sender.send(state.capture(event, key.time));
                             }
                             return LRESULT(1);
                         }
@@ -758,24 +874,62 @@ mod windows_impl {
         }
     }
 
-    fn poll_key_release(app: &AppHandle, vk: i32) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
-            let is_down = unsafe { GetAsyncKeyState(vk) } < 0;
-            if !is_down {
-                std::thread::sleep(Duration::from_millis(30));
-                let _ = app.emit("hotkey://push-to-talk-up", ());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        tracing::warn!("push-to-talk release polling timed out (30s)");
-        let _ = app.emit("hotkey://push-to-talk-up", ());
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn hook_release_invalidates_press_before_worker_drains_input() {
+            let mut state = FallbackState::default();
+            let down = state.capture(FallbackEvent::Down(HOTKEY_PUSH_TO_TALK), 101);
+            let held = down.held.unwrap();
+            assert!(held.load(Ordering::Acquire));
+            let _up = state.capture(FallbackEvent::Up(HOTKEY_PUSH_TO_TALK), 102);
+            assert!(!held.load(Ordering::Acquire));
+            let _next = state.capture(FallbackEvent::Down(HOTKEY_PUSH_TO_TALK), 103);
+            assert!(!held.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn buffered_key_cannot_start_after_session_finishes_even_across_tick_wrap() {
+            let mut state = FallbackState::default();
+            let input = state.capture(FallbackEvent::Down(HOTKEY_HANDS_FREE_RAW), 99);
+            assert!(!after_last_session(input.time, 105, 100));
+            assert!(!after_last_session(100, 105, 100));
+            assert!(after_last_session(101, 105, 100));
+            let wrap = 1u64 << 32;
+            assert!(!after_last_session(u32::MAX, wrap + 2, wrap));
+            assert!(after_last_session(1, wrap + 2, wrap));
+        }
+
+        #[test]
+        fn release_invalidates_queued_press_and_keeps_fifo_order() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut keys = RecordingKeys { tx, press: None };
+            keys.down(3, Some(115), Arc::new(AtomicBool::new(true)));
+            keys.down(3, Some(115), Arc::new(AtomicBool::new(true)));
+            keys.poll_release(|vk| vk == 115);
+            keys.poll_release(|_| false);
+            keys.up();
+            keys.down(4, None, Arc::new(AtomicBool::new(true)));
+            keys.poll_release(|_| panic!("hook key has its own up event"));
+            let (3, RecordingKey::PushDown(Some(first))) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(!first.load(Ordering::Acquire));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok((3, RecordingKey::PushUp(Some(_))))
+            ));
+            let (4, RecordingKey::PushDown(Some(second))) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(second.load(Ordering::Acquire));
+            assert!(rx.try_recv().is_err());
+            keys.up();
+            assert!(!second.load(Ordering::Acquire));
+            assert!(matches!(rx.try_recv(), Ok((4, RecordingKey::PushUp(None)))));
+        }
 
         fn binding(ctrl: bool, alt: bool, key: &str) -> HotkeyBinding {
             HotkeyBinding {

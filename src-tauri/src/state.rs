@@ -1,5 +1,5 @@
 use std::{
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
     time::Instant,
 };
 
@@ -82,7 +82,21 @@ pub enum ProcessingGateOutcome {
     ProcessingCommitted,
 }
 
+/// 途中から開いた画面に渡す表示情報。音声・認識本文・履歴は保持しない。
+#[derive(Clone, serde::Serialize)]
+pub struct ActiveRecording {
+    pub state: RecordingState,
+    pub mode: Mode,
+    pub polish_preset: Option<String>,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    #[serde(skip)]
+    pub ready_since: Option<Instant>,
+}
+
 pub struct AppState {
+    pub(crate) active_recording: std::sync::Mutex<Option<ActiveRecording>>,
+    shortcut_epoch: AtomicU64,
     pub mode: Mutex<Mode>,
     pub recording_state: Mutex<RecordingState>,
     pub settings: Mutex<AppSettings>,
@@ -112,6 +126,8 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            active_recording: std::sync::Mutex::new(None),
+            shortcut_epoch: AtomicU64::new(0),
             mode: Mutex::new(Mode::default()),
             recording_state: Mutex::new(RecordingState::default()),
             settings: Mutex::new(AppSettings::default()),
@@ -135,6 +151,26 @@ impl Default for AppState {
 }
 
 impl AppState {
+    pub(crate) fn shortcut_epoch(&self) -> u64 {
+        self.shortcut_epoch.load(Ordering::Acquire)
+    }
+
+    /// 停止処理を待っていたキーを、次の録音の開始操作に転用しない。
+    pub(crate) fn discard_pending_shortcuts(&self) {
+        // Windowsの入力時刻と比較するため、世代の境界を起動後の経過msで記録する。
+        #[cfg(target_os = "windows")]
+        self.shortcut_epoch.store(
+            unsafe { windows::Win32::System::SystemInformation::GetTickCount64() },
+            Ordering::Release,
+        );
+        #[cfg(not(target_os = "windows"))]
+        self.shortcut_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn cancellation_requested(&self) -> bool {
+        self.cancellation_gate.load(Ordering::Acquire) == CANCELLATION_REQUESTED
+    }
+
     /// Processing commitより先にAcceptingを取得できたEscapeだけを受理する。
     pub fn request_cancellation(&self) -> bool {
         self.cancellation_gate

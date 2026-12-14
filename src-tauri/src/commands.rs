@@ -2,6 +2,10 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use serde::Deserialize;
@@ -39,7 +43,10 @@ use crate::{
         realtime::{realtime_vocabulary_prompt, transcribe_realtime, RealtimeStatus},
         SpeechProvider,
     },
-    state::{AppState, Mode, ProcessingGateOutcome, RecordingState, RecordingTrigger, SessionKind},
+    state::{
+        ActiveRecording, AppState, Mode, ProcessingGateOutcome, RecordingState, RecordingTrigger,
+        SessionKind,
+    },
     tray,
 };
 
@@ -54,6 +61,37 @@ struct SessionUiEvent {
     history_id: Option<String>,
     polish_state: Option<PolishState>,
     error: Option<String>,
+}
+
+fn update_active_recording(state: &AppState, event: &SessionUiEvent) {
+    let mut active = state.active_recording.lock().unwrap();
+    if matches!(event.state, RecordingState::Idle) {
+        *active = None;
+        state.discard_pending_shortcuts();
+    } else {
+        *active = Some(ActiveRecording {
+            state: event.state.clone(),
+            mode: event.mode.clone(),
+            polish_preset: event.polish_preset.clone(),
+            phase: event.phase.clone(),
+            elapsed_ms: 0,
+            ready_since: None,
+        });
+    }
+}
+
+fn publish_session(app: &tauri::AppHandle, event: SessionUiEvent) {
+    update_active_recording(&app.state::<AppState>(), &event);
+    let _ = app.emit("session://state-changed", event);
+}
+
+#[tauri::command]
+pub fn get_active_recording(state: State<'_, AppState>) -> Option<ActiveRecording> {
+    let mut active = state.active_recording.lock().unwrap().clone()?;
+    if let Some(started) = active.ready_since {
+        active.elapsed_ms = started.elapsed().as_millis() as u64;
+    }
+    Some(active)
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -490,6 +528,7 @@ async fn start_recording_locked(
     state: &AppState,
     trigger: RecordingTrigger,
     mode_override: Option<Mode>,
+    ptt_held: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let start_requested = std::time::Instant::now();
     if state.pending_selected_learning.lock().await.is_some()
@@ -549,6 +588,21 @@ async fn start_recording_locked(
             &session_app_process,
         )
     };
+    if ptt_released(&ptt_held) {
+        return Ok(());
+    }
+    let recovery_session = recovery::create_session(
+        app,
+        session_mode.clone(),
+        trigger_label(&trigger),
+        session_polish_preset.clone(),
+        session_app_process.clone(),
+    )
+    .map_err(|error| error.to_string())?;
+    if ptt_released(&ptt_held) {
+        let _ = recovery::delete_session(app, &recovery_session.id);
+        return Ok(());
+    }
     let (partial_tx, mut partial_rx) = if settings.show_live_transcript_in_floating_bar {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         (Some(tx), Some(rx))
@@ -613,14 +667,6 @@ async fn start_recording_locked(
         }
         (None, None)
     };
-    let recovery_session = recovery::create_session(
-        app,
-        session_mode.clone(),
-        trigger_label(&trigger),
-        session_polish_preset.clone(),
-        session_app_process.clone(),
-    )
-    .map_err(|error| error.to_string())?;
     tracing::info!(
         target: "koetype_perf",
         prepare_ms = start_requested.elapsed().as_millis() as u64,
@@ -639,6 +685,7 @@ async fn start_recording_locked(
         correction_snapshot,
         effective_profile.language_mode,
         focused_target,
+        ptt_held.clone(),
     )
     .await
     {
@@ -658,8 +705,8 @@ async fn start_recording_locked(
         "Raw"
     };
     tray::update_status(app, "マイク準備中", mode_label);
-    let _ = app.emit(
-        "session://state-changed",
+    publish_session(
+        app,
         SessionUiEvent {
             state: RecordingState::Recording,
             mode: session_mode,
@@ -693,6 +740,10 @@ async fn start_recording_locked(
                 return;
             }
             let Some(level) = first else {
+                if ptt_released(&ptt_held) {
+                    let _ = cancel_recording_locked(&app_level, &state).await;
+                    return;
+                }
                 let (mode, polish_preset, _) = active_session_snapshot(&state).await;
                 let _ = hotkey::set_cancel_hotkey_enabled(false);
                 let outcome = session_service::cancel_session_inner(&state).await;
@@ -702,8 +753,8 @@ async fn start_recording_locked(
                     let _ = recovery::mark_failed(&app_level, &id, error.clone());
                 }
                 tray::update_status(&app_level, "エラー", mode_label);
-                let _ = app_level.emit(
-                    "session://state-changed",
+                publish_session(
+                    &app_level,
                     SessionUiEvent {
                         state: RecordingState::Idle,
                         mode,
@@ -814,8 +865,8 @@ async fn stop_recording_locked(app: &tauri::AppHandle, state: &AppState) -> Resu
     }
 
     let (mode, polish_preset, target_window) = active_session_snapshot(state).await;
-    let _ = app.emit(
-        "session://state-changed",
+    publish_session(
+        app,
         SessionUiEvent {
             state: RecordingState::Processing,
             mode: mode.clone(),
@@ -912,8 +963,8 @@ async fn stop_recording_locked(app: &tauri::AppHandle, state: &AppState) -> Resu
         }
     };
 
-    let _ = app.emit(
-        "session://state-changed",
+    publish_session(
+        app,
         SessionUiEvent {
             state: RecordingState::Idle,
             mode,
@@ -1010,8 +1061,8 @@ async fn cancel_recording_locked(app: &tauri::AppHandle, state: &AppState) -> Re
         "Raw"
     };
     tray::update_status(app, "待機中", mode_label);
-    let _ = app.emit(
-        "session://state-changed",
+    publish_session(
+        app,
         SessionUiEvent {
             state: RecordingState::Idle,
             mode,
@@ -1078,6 +1129,7 @@ async fn start_selected_voice_edit_locked(
         corrections::CorrectionSessionSnapshot::default(),
         settings.language_mode,
         Some(capture.target.clone()),
+        None,
     )
     .await
     {
@@ -1146,6 +1198,7 @@ async fn stop_selected_voice_edit_locked(
             *state.recording_trigger.lock().await = None;
             *state.session_kind.lock().await = None;
             state.reset_cancellation_gate();
+            state.discard_pending_shortcuts();
             tray::update_status(app, "エラー", "Voice Edit");
             return Err(
                 "選択音声編集の内部状態が不整合でした。元の選択本文は変更していません。"
@@ -1296,6 +1349,7 @@ async fn stop_selected_voice_edit_locked(
     *state.recording_trigger.lock().await = None;
     *state.session_kind.lock().await = None;
     state.reset_cancellation_gate();
+    state.discard_pending_shortcuts();
     tray::update_status(
         app,
         if result.is_ok() {
@@ -1317,6 +1371,7 @@ async fn cancel_selected_voice_edit_recording_locked(
     }
     let active = state.active_selected_voice_edit.lock().await.take();
     let outcome = session_service::cancel_session_inner(state).await;
+    state.discard_pending_shortcuts();
     *state.session_kind.lock().await = None;
     *state.recording_trigger.lock().await = None;
     if let Some(active) = active {
@@ -1359,7 +1414,7 @@ pub async fn start_recording_session(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _guard = state.session_action.lock().await;
-    start_recording_locked(&app, &state, RecordingTrigger::Manual, None).await
+    start_recording_locked(&app, &state, RecordingTrigger::Manual, None, None).await
 }
 
 #[tauri::command]
@@ -1402,8 +1457,8 @@ async fn stop_recording_preview_locked(
     }
 
     let (mode, polish_preset, _) = active_session_snapshot(state).await;
-    let _ = app.emit(
-        "session://state-changed",
+    publish_session(
+        app,
         SessionUiEvent {
             state: RecordingState::Processing,
             mode: mode.clone(),
@@ -1441,8 +1496,8 @@ async fn stop_recording_preview_locked(
         }
     }
 
-    let _ = app.emit(
-        "session://state-changed",
+    publish_session(
+        app,
         SessionUiEvent {
             state: RecordingState::Idle,
             mode,
@@ -1475,7 +1530,7 @@ pub async fn start_onboarding_test_recording(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _guard = state.session_action.lock().await;
-    start_recording_locked(&app, &state, RecordingTrigger::Manual, None).await
+    start_recording_locked(&app, &state, RecordingTrigger::Manual, None, None).await
 }
 
 #[tauri::command]
@@ -1487,21 +1542,80 @@ pub async fn stop_onboarding_test_recording(
     stop_recording_preview_locked(&app, &state).await
 }
 
+pub(crate) enum RecordingKey {
+    PushDown(Option<Arc<AtomicBool>>),
+    PushUp(Option<std::time::Instant>),
+    Toggle(Mode),
+    Cancel,
+}
+
+fn ptt_released(held: &Option<Arc<AtomicBool>>) -> bool {
+    held.as_ref()
+        .is_some_and(|key| !key.load(Ordering::Acquire))
+}
+
+pub(crate) async fn handle_recording_key(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    epoch: u64,
+    key: RecordingKey,
+) -> Result<(), String> {
+    if let RecordingKey::PushUp(Some(deadline)) = &key {
+        tokio::time::sleep_until((*deadline).into()).await;
+    }
+    let _guard = state.session_action.lock().await;
+    if epoch != state.shortcut_epoch() {
+        return Ok(());
+    }
+    let recording = state.recording_state.lock().await.clone();
+    let (action, mode, held) = match key {
+        RecordingKey::PushDown(held) => (push_to_talk_down_action(&recording), None, held),
+        RecordingKey::PushUp(_) => {
+            let trigger = state.recording_trigger.lock().await;
+            (
+                push_to_talk_up_action(&recording, trigger.as_ref()),
+                None,
+                None,
+            )
+        }
+        RecordingKey::Toggle(mode) => (hands_free_action(&recording), Some(mode), None),
+        RecordingKey::Cancel => {
+            if !state.cancellation_requested() {
+                return Ok(());
+            }
+            let selected = *state.session_kind.lock().await == Some(SessionKind::SelectedVoiceEdit);
+            let result = cancel_recording_locked(app, state).await;
+            if selected {
+                let _ = app.emit("hotkey://voice-edit-cancelled", ());
+            }
+            return result.map(|_| ());
+        }
+    };
+    match action {
+        ShortcutAction::Start(trigger) if !ptt_released(&held) => {
+            let result = start_recording_locked(app, state, trigger, mode, held).await;
+            if result.is_err() {
+                state.discard_pending_shortcuts();
+            }
+            result
+        }
+        ShortcutAction::Stop => stop_recording_locked(app, state).await.map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 pub async fn push_to_talk_down(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let _guard = state.session_action.lock().await;
-    let recording_state = state.recording_state.lock().await.clone();
-    match push_to_talk_down_action(&recording_state) {
-        ShortcutAction::Start(trigger) => start_recording_locked(&app, &state, trigger, None).await,
-        ShortcutAction::Stop => {
-            stop_recording_locked(&app, &state).await?;
-            Ok(())
-        }
-        ShortcutAction::Ignore => Ok(()),
-    }
+    handle_recording_key(
+        &app,
+        &state,
+        state.shortcut_epoch(),
+        RecordingKey::PushDown(None),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1509,16 +1623,13 @@ pub async fn push_to_talk_up(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let _guard = state.session_action.lock().await;
-    let recording_state = state.recording_state.lock().await.clone();
-    let trigger = state.recording_trigger.lock().await.clone();
-    if matches!(
-        push_to_talk_up_action(&recording_state, trigger.as_ref()),
-        ShortcutAction::Stop
-    ) {
-        stop_recording_locked(&app, &state).await?;
-    }
-    Ok(())
+    handle_recording_key(
+        &app,
+        &state,
+        state.shortcut_epoch(),
+        RecordingKey::PushUp(None),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1535,18 +1646,13 @@ pub async fn toggle_hands_free_recording_for_mode(
     state: State<'_, AppState>,
     mode: Mode,
 ) -> Result<(), String> {
-    let _guard = state.session_action.lock().await;
-    let recording_state = state.recording_state.lock().await.clone();
-    match hands_free_action(&recording_state) {
-        ShortcutAction::Start(trigger) => {
-            start_recording_locked(&app, &state, trigger, Some(mode)).await
-        }
-        ShortcutAction::Stop => {
-            stop_recording_locked(&app, &state).await?;
-            Ok(())
-        }
-        ShortcutAction::Ignore => Ok(()),
-    }
+    handle_recording_key(
+        &app,
+        &state,
+        state.shortcut_epoch(),
+        RecordingKey::Toggle(mode),
+    )
+    .await
 }
 
 fn normalize_polish_preset(preset: &str) -> Result<String, String> {
@@ -3527,6 +3633,38 @@ pub async fn save_settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_active_metadata_is_replayed_and_terminal_events_invalidate_keys() {
+        use super::{update_active_recording, AppState, Mode, RecordingState, SessionUiEvent};
+        let state = AppState::default();
+        let epoch = state.shortcut_epoch();
+        let mut event = SessionUiEvent {
+            state: RecordingState::Recording,
+            phase: "preparing".to_string(),
+            mode: Mode::Polish,
+            polish_preset: Some("memo".into()),
+            raw_text: Some("private-raw".into()),
+            final_text: Some("private-final".into()),
+            history_id: None,
+            polish_state: None,
+            error: None,
+        };
+        update_active_recording(&state, &event);
+        event.state = RecordingState::Processing;
+        event.phase = "transcribing".into();
+        update_active_recording(&state, &event);
+        let snapshot = serde_json::to_value(&*state.active_recording.lock().unwrap()).unwrap();
+        assert_eq!(snapshot["mode"], "polish");
+        assert_eq!(snapshot["phase"], "transcribing");
+        assert!(snapshot.get("raw_text").is_none() && snapshot.get("final_text").is_none());
+        assert_eq!(epoch, state.shortcut_epoch());
+        event.state = RecordingState::Idle;
+        event.phase = "completed".into();
+        update_active_recording(&state, &event);
+        assert!(state.active_recording.lock().unwrap().is_none());
+        assert_ne!(epoch, state.shortcut_epoch());
+    }
+
     #[test]
     fn stopped_or_replaced_capture_cannot_signal_readiness() {
         let (tx, rx) = tokio::sync::watch::channel(false);

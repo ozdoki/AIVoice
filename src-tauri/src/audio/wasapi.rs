@@ -1,5 +1,13 @@
 use anyhow::bail;
-use std::{path::PathBuf, ptr::null_mut, slice};
+use std::{
+    path::PathBuf,
+    ptr::null_mut,
+    slice,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::watch;
 use windows::{
     core::GUID,
@@ -48,6 +56,7 @@ pub struct WasapiInput {
     pub level_tx: Option<tokio::sync::mpsc::UnboundedSender<f32>>,
     pub chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<AudioChunk>>,
     pub wav_path: Option<PathBuf>,
+    pub(crate) ptt_held: Option<Arc<AtomicBool>>,
 }
 
 impl AudioInput for WasapiInput {
@@ -61,6 +70,7 @@ impl AudioInput for WasapiInput {
             self.level_tx.clone(),
             self.chunk_tx.clone(),
             self.wav_path.clone(),
+            self.ptt_held.as_deref(),
         );
         unsafe {
             CoUninitialize();
@@ -131,12 +141,29 @@ fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|&s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
+fn can_start_capture(stop_rx: &watch::Receiver<bool>, ptt_held: Option<&AtomicBool>) -> bool {
+    !*stop_rx.borrow() && ptt_held.is_none_or(|held| held.load(Ordering::Acquire))
+}
+
+#[test]
+fn release_during_device_setup_prevents_microphone_start() {
+    let (stop, rx) = watch::channel(false);
+    let held = AtomicBool::new(true);
+    assert!(can_start_capture(&rx, Some(&held)));
+    held.store(false, Ordering::Release);
+    assert!(!can_start_capture(&rx, Some(&held)));
+    assert!(can_start_capture(&rx, None));
+    stop.send(true).unwrap();
+    assert!(!can_start_capture(&rx, None));
+}
+
 fn capture_inner(
     stop_rx: watch::Receiver<bool>,
     device_id: Option<&str>,
     level_tx: Option<tokio::sync::mpsc::UnboundedSender<f32>>,
     chunk_tx: Option<tokio::sync::mpsc::UnboundedSender<AudioChunk>>,
     wav_path: Option<PathBuf>,
+    ptt_held: Option<&AtomicBool>,
 ) -> anyhow::Result<CapturedAudio> {
     let init_started = std::time::Instant::now();
     unsafe {
@@ -182,6 +209,11 @@ fn capture_inner(
         let event = CreateEventW(None, false, false, None)?;
         client.SetEventHandle(event)?;
         let capture: IAudioCaptureClient = client.GetService()?;
+        // デバイス初期化中にも離鍵・停止され得る。録音開始前に再確認する。
+        if !can_start_capture(&stop_rx, ptt_held) {
+            CloseHandle(event).ok();
+            bail!("マイク開始前に録音が停止されました。");
+        }
         let start_requested = std::time::Instant::now();
         client.Start()?;
         let started = std::time::Instant::now();

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { Dismiss20Regular, Settings24Regular } from "@fluentui/react-icons";
+import { listenToSession } from "./sessionEvents";
 import { ModeSwitch } from "./components/ModeSwitch";
 import { OnboardingPanel } from "./components/OnboardingPanel";
 import { SessionPanel } from "./components/SessionPanel";
@@ -98,17 +99,8 @@ function App() {
 
     const setup = async () => {
       const offs = await Promise.all([
-        listen<{
-          state: RecordingState;
-          mode: Mode;
-          polish_preset: string | null;
-          phase?: SessionPhase;
-          raw_text: string | null;
-          final_text: string | null;
-          history_id: string | null;
-          polish_state: PolishState | null;
-          error: string | null;
-        }>("session://state-changed", (event) => {
+        listenToSession((payload) => {
+          if (disposed) return;
           const {
             state,
             mode: resultMode,
@@ -119,7 +111,7 @@ function App() {
             history_id,
             polish_state,
             error,
-          } = event.payload;
+          } = payload;
           if (cancelNoticeTimerRef.current !== null) {
             window.clearTimeout(cancelNoticeTimerRef.current);
             cancelNoticeTimerRef.current = null;
@@ -127,7 +119,7 @@ function App() {
           setRecordingState(state);
           setSessionPhase(phase ?? (state === "recording" ? "recording" : state === "processing" ? "transcribing" : "idle"));
           if (state === "recording") {
-            setRecordingStartedAt(phase === "preparing" ? null : Date.now());
+            setRecordingStartedAt(phase === "preparing" ? null : Date.now() - (payload.elapsed_ms ?? 0));
             setLastPolishState(null);
             setLastHistoryId(null);
             if (error) setLastError(error);
@@ -149,35 +141,13 @@ function App() {
               }, 1000);
             }
           }
-        }),
-        listen<{ phase: SessionPhase }>("session://phase-changed", (event) => {
-          if (event.payload.phase === "recording") setRecordingStartedAt(Date.now());
-          setSessionPhase(event.payload.phase);
-        }),
-        listen("hotkey://push-to-talk-down", () => {
-          invoke("push_to_talk_down").catch((error) => setLastError(String(error)));
-        }),
-        listen("hotkey://push-to-talk-up", () => {
-          invoke("push_to_talk_up").catch((error) => setLastError(String(error)));
-        }),
-        listen("hotkey://hands-free-raw-toggle", () => {
-          invoke("toggle_hands_free_recording_for_mode", { mode: "raw" }).catch((error) =>
-            setLastError(String(error))
-          );
-        }),
-        listen("hotkey://hands-free-polish-toggle", () => {
-          invoke("toggle_hands_free_recording_for_mode", { mode: "polish" }).catch((error) =>
-            setLastError(String(error))
-          );
-        }),
-        listen("hotkey://cancel-recording", () => {
-          invoke("cancel_recording_session")
-            .then(() => setSelectedVoiceEditPhase("idle"))
-            .catch((error) => {
-              setSelectedVoiceEditPhase("idle");
-              setLastError(String(error));
-            });
-        }),
+        }, (phase) => {
+          if (disposed) return;
+          if (phase === "recording") setRecordingStartedAt(Date.now());
+          setSessionPhase(phase);
+        }, (error) => setLastError(String(error))),
+        listen<string>("hotkey://recording-error", ({ payload }) => setLastError(payload)),
+        listen("hotkey://voice-edit-cancelled", () => setSelectedVoiceEditPhase("idle")),
         listen("hotkey://voice-edit-selected", () => {
           if (selectedVoiceEditBusyRef.current) return;
           selectedVoiceEditBusyRef.current = true;
